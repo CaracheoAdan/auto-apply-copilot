@@ -1,0 +1,31 @@
+{
+  "name": "auto-apply-copilot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Bot automatizado de postulación a empleos (LinkedIn, Indeed, Computrabajo) con Playwright, Gemini 2.5 Flash, lectura de CV PDF, Panel Web y modo Human-in-the-loop",
+  "scripts": {
+    "start": "tsx src/index.ts",
+    "ui": "tsx src/index.ts --ui",
+    "login": "tsx src/index.ts --login=linkedin",
+    "login:indeed": "tsx src/index.ts --login=indeed",
+    "login:computrabajo": "tsx src/index.ts --login=computrabajo",
+    "preview": "tsx src/index.ts --preview=all",
+    "bot": "tsx src/index.ts --bot=linkedin",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc"
+  },
+  "dependencies": {
+    "@google/genai": "^3.9.0",
+    "better-sqlite3": "^13.2.0",
+    "dotenv": "^18.0.0",
+    "pdf-parse": "^2.4.5",
+    "playwright": "^1.66.0"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^24.0.0",
+    "tsx": "^4.23.0",
+    "typescript": "^5.9.0"
+  }
+}

@@ -1,0 +1,85 @@
+/* ==========================================================================
+   Obsidian Studio Design System — Tokens Centralizados
+   Inspirado en Linear / Vercel / Stripe: profundidad controlada, contraste AA+
+   ========================================================================== */
+
+:root {
+  /* Superficies y elevación */
+  --bg-canvas: #09090b;
+  --bg-surface: #111114;
+  --bg-elevated: #17171c;
+  --bg-subtle: #141418;
+  --bg-hover: #1e1e26;
+  --bg-glass: rgba(13, 13, 17, 0.78);
+  --bg-glass-strong: rgba(17, 17, 21, 0.9);
+
+  /* Bordes y anillos */
+  --border-subtle: rgba(255, 255, 255, 0.07);
+  --border-default: rgba(255, 255, 255, 0.12);
+  --border-strong: rgba(255, 255, 255, 0.2);
+  --highlight-inset: inset 0 1px 0 rgba(255, 255, 255, 0.045);
+
+  /* Jerarquía tipográfica (WCAG AA+) */
+  --text-primary: #f4f4f6;
+  --text-secondary: #a1a1aa;
+  --text-tertiary: #71717a;
+
+  /* Acentos quirúrgicos */
+  --accent-indigo: #6366f1;
+  --accent-indigo-hover: #7c7ff6;
+  --accent-indigo-soft: rgba(99, 102, 241, 0.14);
+  --accent-indigo-border: rgba(99, 102, 241, 0.36);
+
+  --semantic-emerald: #10b981;
+  --semantic-emerald-hover: #059669;
+  --semantic-emerald-soft: rgba(16, 185, 129, 0.12);
+  --semantic-emerald-border: rgba(16, 185, 129, 0.34);
+
+  --semantic-amber: #f59e0b;
+  --semantic-amber-soft: rgba(245, 158, 11, 0.13);
+  --semantic-amber-border: rgba(245, 158, 11, 0.38);
+
+  --semantic-sky: #38bdf8;
+  --semantic-sky-soft: rgba(56, 189, 248, 0.12);
+  --semantic-sky-border: rgba(56, 189, 248, 0.34);
+
+  --semantic-rose: #f43f5e;
+  --semantic-rose-hover: #e11d48;
+  --semantic-rose-soft: rgba(244, 63, 94, 0.12);
+  --semantic-rose-border: rgba(244, 63, 94, 0.36);
+
+  /* Acentos por plataforma */
+  --brand-linkedin: #38bdf8;
+  --brand-indeed: #818cf8;
+  --brand-computrabajo: #fb923c;
+
+  /* Tipografía */
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Ritmo de espaciado (múltiplos de 4px/8px) */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* Radios */
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-full: 9999px;
+
+  /* Sombras multicapa */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35), 0 4px 12px rgba(0, 0, 0, 0.25);
+  --shadow-md: 0 2px 4px rgba(0, 0, 0, 0.4), 0 12px 32px rgba(0, 0, 0, 0.42);
+  --shadow-lg: 0 8px 20px rgba(0, 0, 0, 0.5), 0 24px 56px rgba(0, 0, 0, 0.65);
+
+  /* Anillos de foco y curvas de animación */
+  --focus-ring: 0 0 0 2px #09090b, 0 0 0 4px rgba(99, 102, 241, 0.72);
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --duration-fast: 150ms;
+  --duration-base: 240ms;
+}

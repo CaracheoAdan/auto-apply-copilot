@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Auto-Apply Copilot · Studio</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="/assets/tokens.css" />
+  <link rel="stylesheet" href="/assets/components.css" />
+</head>
+<body>
+  <!-- Navbar sticky con vidrio esmerilado -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2L14.8 8.6L21.5 9.4L16.4 14L17.9 20.6L12 17.1L6.1 20.6L7.6 14L2.5 9.4L9.2 8.6L12 2Z" />
+          </svg>
+        </div>
+        <div style="min-width: 0;">
+          <h1 class="brand-title">Auto-Apply Copilot</h1>
+          <p id="candidateSummary" class="brand-sub">Conectando con el perfil local...</p>
+        </div>
+      </div>
+
+      <div class="topbar-meta">
+        <span id="geminiBadge" class="pill-badge warn">Gemini: verificando...</span>
+        <span id="taskBadge" class="pill-badge">
+          <span class="pulse-dot"></span>
+          <span>Sin tareas activas</span>
+        </span>
+        <button class="btn btn-ghost btn-sm" type="button" onclick="scrollToConsole()">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="4 17 10 11 4 5" />
+            <line x1="12" y1="19" x2="20" y2="19" />
+          </svg>
+          Consola
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Banner de error visible cuando falla una tarea -->
+    <section id="errorBanner" class="error-banner banner-enter" role="alert">
+      <div class="error-banner-head">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="10" />
+          <line x1="12" y1="8" x2="12" y2="12" />
+          <line x1="12" y1="16" x2="12.01" y2="16" />
+        </svg>
+        <span id="errorBannerTitle">Error en tarea</span>
+      </div>
+      <pre id="errorBannerMessage"></pre>
+    </section>
+
+    <!-- Banner prioritario: Freno Human-in-the-loop / Login / Verificación -->
+    <section id="promptBanner" class="prompt-banner banner-enter" role="status" aria-live="polite">
+      <div class="prompt-head">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+          <line x1="12" y1="9" x2="12" y2="13" />
+          <line x1="12" y1="17" x2="12.01" y2="17" />
+        </svg>
+        <span>Acción requerida en Chromium — Control Human-in-the-loop</span>
+      </div>
+      <p id="promptMessage" class="prompt-message"></p>
+      <div id="promptButtons" class="prompt-actions"></div>
+      <div class="prompt-custom-row">
+        <input id="promptCustomInput" class="input" type="text" placeholder="Respuesta personalizada opcional..." style="flex: 1; min-width: 220px;" />
+        <button class="btn btn-secondary" type="button" onclick="sendPromptResponse(document.getElementById('promptCustomInput').value)">
+          Enviar texto
+        </button>
+      </div>
+    </section>
+
+    <!-- Bento KPI Strip -->
+    <section class="kpi-grid" aria-label="Resumen de vacantes">
+      <div class="kpi-card">
+        <div class="kpi-label">
+          <span>Planeadas (por aprobar)</span>
+          <span class="pill-badge info" style="padding: 1px 7px;">Preview</span>
+        </div>
+        <div id="kpiPlanned" class="kpi-value tabular">—</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">
+          <span>Listas para validar</span>
+          <span class="pill-badge warn" style="padding: 1px 7px;">Freno</span>
+        </div>
+        <div id="kpiValidate" class="kpi-value tabular">—</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">
+          <span>Enviadas</span>
+          <span class="pill-badge ok" style="padding: 1px 7px;">Confirmadas</span>
+        </div>
+        <div id="kpiSent" class="kpi-value tabular">—</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">
+          <span>Descartadas por filtro</span>
+          <span class="pill-badge err" style="padding: 1px 7px;">IA</span>
+        </div>
+        <div id="kpiDiscarded" class="kpi-value tabular">—</div>
+      </div>
+    </section>
+
+    <!-- Bento Asimétrico Superior: CV + Vista Previa -->
+    <section class="bento-command">
+      <!-- 1. Currículum PDF -->
+      <article class="panel">
+        <div class="section-header">
+          <div>
+            <h2 class="section-title">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                <polyline points="14 2 14 8 20 8" />
+                <line x1="16" y1="13" x2="8" y2="13" />
+                <line x1="16" y1="17" x2="8" y2="17" />
+              </svg>
+              Mi Currículum (cv.pdf)
+            </h2>
+            <p class="section-desc">Base real que Gemini usa para evaluar y responder formularios.</p>
+          </div>
+          <span id="cvStatusBadge" class="pill-badge warn">Verificando...</span>
+        </div>
+
+        <div id="dropzone" class="dropzone">
+          <div class="dropzone-icon" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="17 8 12 3 7 8" />
+              <line x1="12" y1="3" x2="12" y2="15" />
+            </svg>
+          </div>
+          <div style="font-size: 0.86rem;">
+            Arrastra tu <strong>cv.pdf</strong> aquí o selecciónalo desde tu equipo
+          </div>
+          <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px;">
+            <label class="dropzone-file-label">
+              <input id="cvFileInput" class="sr-only-input" type="file" accept="application/pdf" onchange="onFilePicked(this)" />
+              <span id="cvFileChosenLabel">Elegir archivo PDF</span>
+            </label>
+            <button class="btn btn-primary btn-sm" type="button" onclick="uploadSelectedCv()">Subir CV</button>
+            <button id="btnOpenCvModal" class="btn btn-secondary btn-sm" type="button" onclick="openCvModal()" style="display: none;">
+              Ver texto leído
+            </button>
+          </div>
+        </div>
+
+        <div class="cv-footer-meta">
+          <span id="cvPathInfo" class="mono" style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%;"></span>
+        </div>
+      </article>
+
+      <!-- 2. Centro de Vista Previa / Dry-Run -->
+      <article class="panel">
+        <div class="section-header">
+          <div>
+            <h2 class="section-title">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="8" />
+                <line x1="21" y1="21" x2="16.65" y2="16.65" />
+              </svg>
+              Previsualizar Postulaciones (Dry-Run)
+            </h2>
+            <p class="section-desc">Evalúa vacantes reales en tus plataformas sin abrir ni enviar formularios aún.</p>
+          </div>
+          <span class="pill-badge indigo">Sin postular</span>
+        </div>
+
+        <div class="control-group">
+          <span class="control-label">Plataformas</span>
+          <div class="pill-toggle-row">
+            <label class="toggle-pill">
+              <input type="checkbox" name="previewPlatform" value="linkedin" checked />
+              <span><i class="toggle-dot"></i>LinkedIn</span>
+            </label>
+            <label class="toggle-pill">
+              <input type="checkbox" name="previewPlatform" value="indeed" checked />
+              <span><i class="toggle-dot"></i>Indeed MX</span>
+            </label>
+            <label class="toggle-pill">
+              <input type="checkbox" name="previewPlatform" value="computrabajo" checked />
+              <span><i class="toggle-dot"></i>Computrabajo MX</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <span class="control-label">Ciudades permitidas</span>
+          <div class="pill-toggle-row">
+            <label class="toggle-pill">
+              <input type="checkbox" name="previewLocation" value="Celaya, Guanajuato" checked />
+              <span><i class="toggle-dot"></i>Celaya</span>
+            </label>
+            <label class="toggle-pill">
+              <input type="checkbox" name="previewLocation" value="León, Guanajuato" checked />
+              <span><i class="toggle-dot"></i>León</span>
+            </label>
+            <label class="toggle-pill">
+              <input type="checkbox" name="previewLocation" value="Querétaro, México" checked />
+              <span><i class="toggle-dot"></i>Querétaro</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="control-group" style="display: flex; align-items: center; gap: 12px;">
+          <label for="maxPerPlatform" class="control-label" style="margin: 0;">Máx. planeadas por plataforma</label>
+          <input id="maxPerPlatform" class="input tabular" type="number" min="1" max="20" value="5" style="width: 76px;" />
+        </div>
+
+        <div class="command-actions">
+          <button id="btnPreview" class="btn btn-primary" type="button" onclick="startPreview()">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="5 3 19 12 5 21 5 3" />
+            </svg>
+            Buscar y Previsualizar con Gemini
+          </button>
+          <button id="btnApplyPlanned" class="btn btn-success" type="button" onclick="applyAllPlanned()">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" />
+              <polyline points="22 4 12 14.01 9 11.01" />
+            </svg>
+            Postular a las Planeadas (Human-in-the-loop)
+          </button>
+        </div>
+      </article>
+    </section>
+
+    <!-- 3. Sesiones Guardadas por Plataforma -->
+    <section>
+      <div class="section-header" style="margin-bottom: 12px;">
+        <div>
+          <h2 class="section-title">Sesiones Persistentes por Plataforma</h2>
+          <p class="section-desc">Cada portal conserva sus cookies en un perfil aislado de Chromium.</p>
+        </div>
+      </div>
+      <div id="sessionsGrid" class="sessions-grid"></div>
+    </section>
+
+    <!-- 4. Workspace de Postulaciones -->
+    <section class="panel">
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">Postulaciones Evaluadas por Plataforma</h2>
+          <p id="totalsSummary" class="section-desc tabular">Cargando métricas...</p>
+        </div>
+        <div class="search-box">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="11" cy="11" r="8" />
+            <line x1="21" y1="21" x2="16.65" y2="16.65" />
+          </svg>
+          <input
+            id="jobSearchInput"
+            class="input"
+            type="text"
+            placeholder="Filtrar por puesto, empresa o ciudad..."
+            oninput="onSearchInput(this.value)"
+          />
+        </div>
+      </div>
+
+      <div class="filter-toolbar">
+        <div class="segmented" id="platformTabs" role="tablist" aria-label="Filtrar por plataforma">
+          <button class="seg-btn active" type="button" onclick="setPlatformFilter('all', this)">Todas</button>
+          <button class="seg-btn" type="button" onclick="setPlatformFilter('linkedin', this)">LinkedIn</button>
+          <button class="seg-btn" type="button" onclick="setPlatformFilter('indeed', this)">Indeed</button>
+          <button class="seg-btn" type="button" onclick="setPlatformFilter('computrabajo', this)">Computrabajo</button>
+        </div>
+
+        <div class="segmented" id="statusTabs" role="tablist" aria-label="Filtrar por estado">
+          <button class="seg-btn active" type="button" onclick="setStatusFilter('planeada', this)">
+            Planeadas <span id="countPlaneada" class="seg-count tabular">0</span>
+          </button>
+          <button class="seg-btn" type="button" onclick="setStatusFilter('lista_para_validar', this)">
+            Por validar <span id="countValidar" class="seg-count tabular">0</span>
+          </button>
+          <button class="seg-btn" type="button" onclick="setStatusFilter('enviada', this)">
+            Enviadas <span id="countEnviada" class="seg-count tabular">0</span>
+          </button>
+          <button class="seg-btn" type="button" onclick="setStatusFilter('descartada', this)">
+            Descartadas <span id="countDescartada" class="seg-count tabular">0</span>
+          </button>
+          <button class="seg-btn" type="button" onclick="setStatusFilter('all', this)">Todas</button>
+        </div>
+      </div>
+
+      <div id="jobsList" class="jobs-grid"></div>
+    </section>
+
+    <!-- 5. Consola en Vivo Colapsable -->
+    <section id="consoleSection" class="console-panel">
+      <div class="console-head">
+        <div class="section-title" style="font-size: 0.86rem;">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="4 17 10 11 4 5" />
+            <line x1="12" y1="19" x2="20" y2="19" />
+          </svg>
+          Consola en Vivo
+        </div>
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <button class="btn btn-ghost btn-sm" type="button" onclick="copyConsoleLogs()">Copiar logs</button>
+          <button id="btnToggleConsole" class="btn btn-secondary btn-sm" type="button" onclick="toggleConsole()">Ocultar</button>
+        </div>
+      </div>
+      <div id="consoleBody" class="console-body">
+        <pre id="liveLogs" class="console-pre">Esperando actividad del bot...</pre>
+      </div>
+    </section>
+  </main>
+
+  <!-- Modal para leer el texto extraído de cv.pdf -->
+  <div id="cvModalBackdrop" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="cvModalTitle" onclick="if (event.target === this) closeCvModal()">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="cvModalTitle">Texto extraído de cv.pdf (Contexto enviado a Gemini)</h3>
+        <button class="btn btn-ghost btn-sm" type="button" onclick="closeCvModal()">Cerrar (Esc)</button>
+      </div>
+      <div class="modal-body">
+        <pre id="cvModalText"></pre>
+      </div>
+    </div>
+  </div>
+
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>
