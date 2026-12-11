@@ -95,6 +95,13 @@ export class AiService {
     return this.ai;
   }
 
+  private isNonRetryableError(error: unknown): boolean {
+    const msg = error instanceof Error ? error.message : String(error);
+    return /"code"\s*:\s*40[0134]\b|\b(400|401|403|404)\b|NOT_FOUND|INVALID_ARGUMENT|PERMISSION_DENIED/.test(
+      msg,
+    );
+  }
+
   private async withRetry<T>(fn: () => Promise<T>, maxRetries = 3): Promise<T> {
     let lastError: unknown;
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
@@ -102,6 +109,9 @@ export class AiService {
         return await fn();
       } catch (error) {
         lastError = error;
+        if (this.isNonRetryableError(error)) {
+          throw error instanceof Error ? error : new Error(String(error));
+        }
         if (attempt < maxRetries) {
           const waitMs = 1500 * attempt;
           await new Promise<void>((resolve) => {
@@ -114,37 +124,61 @@ export class AiService {
   }
 
   /**
-   * Evalúa con Gemini 2.5 Flash (JSON estructurado) si la vacante encaja con el CV real y las reglas.
+   * Evalúa con Gemini (JSON estructurado) si la vacante encaja con el CV real y las reglas configuradas.
+   * Nunca descarta una vacante únicamente por no tener descripción extraída.
    */
   async evaluateJob(job: JobDetails): Promise<JobEvaluationResult> {
+    const cleanDesc = (job.description || '').trim();
+    const missingDescription =
+      cleanDesc.length < 60 || cleanDesc.includes('Sin descripción extraída');
+
+    const allowedLocationsText =
+      this.profile.relocationLocations.length > 0
+        ? this.profile.relocationLocations.join(', ')
+        : this.profile.baseLocation;
+    const remoteRule = this.profile.allowRemote
+      ? 'o modalidad 100% remota'
+      : '(NO aceptar modalidad remota si exige otra ubicación; validar presencia en las ciudades permitidas)';
+
+    const excludedRulesBlock =
+      this.profile.excludedRoles.length > 0
+        ? this.profile.excludedRoles.map((r, idx) => `  - ${idx + 1}. ${r}`).join('\n')
+        : '  - Ninguna exclusión fija adicional; evalúa según los roles objetivo y el CV.';
+
+    const targetRolesBlock =
+      this.profile.targetRoles.length > 0
+        ? this.profile.targetRoles.map((r) => `- ${r}`).join('\n')
+        : '- Roles afines al CV del candidato.';
+
     const prompt = [
-      'Eres un filtro estricto de reclutamiento técnico en México.',
-      'Evalúa la vacante comparándola contra el CV REAL del candidato y sus reglas de exclusión.',
+      'Eres un filtro inteligente de reclutamiento laboral en México.',
+      'Evalúa la vacante comparándola contra el CV REAL del candidato, sus puestos objetivo y sus ubicaciones configuradas.',
       '',
       '=== PERFIL Y CV REAL DEL CANDIDATO ===',
       this.profileContext,
       '',
-      '=== REGLAS ESTRICTAS DE DESCARTE (OBLIGATORIO RESPETAR) ===',
-      '1. DESCARTAR (aplica: false) si es un puesto 100% de desarrollo de software / programación pura (Frontend, Backend, Fullstack, Software Engineer, React, Angular, Node, Java, .NET, Mobile, QA Automation puro).',
-      '2. DESCARTAR (aplica: false) si es un puesto especializado de Administrador de Redes / Network Engineer Senior (CCNP, CCIE, BGP, MPLS, OSPF avanzado, arquitectura de redes empresariales o firewalling avanzado), porque el candidato solo tiene conocimientos básicos/operativos de red (TCP/IP, VLANs básicas, cableado, diagnóstico).',
-      '3. DESCARTAR (aplica: false) si es de ventas, ejecutivo comercial, prospección, telemarketing o soporte call center genérico Nivel 1 básico.',
-      '4. DESCARTAR (aplica: false) cualquier vacante presencial o híbrida ubicada fuera de Celaya (Guanajuato), León (Guanajuato) o Querétaro (incluyendo otras ciudades como CDMX, Guadalajara, Monterrey, Irapuato, Salamanca, etc., salvo si es 100% remota en México).',
-      '5. DESCARTAR (aplica: false) si exige inglés fluido/C1-C2 obligatorio y excluyente (el nivel del candidato es B1 intermedio).',
-      `6. REGLA ESTRICTA DE SUELDO: Si la vacante publica sueldo mensual explícitamente inferior a ${this.profile.minVisibleSalary} MXN (menor a $15,000), DESCARTAR (aplica: false). Si el sueldo está entre ${this.profile.minVisibleSalary} y ${this.profile.expectedSalary - 1} MXN (entre $15,000 y $18,000) y cumple con el rol/CV/ciudad, INCLUIR (aplica: true) prefijando la razón exactamente con "[Sueldo $15k-$18k] ". Si es >= ${this.profile.expectedSalary} MXN o no publica sueldo, INCLUIR normalmente (aplica: true) si cumple con el rol/CV/ciudad.`,
+      '=== REGLAS DE DESCARTE CONFIGURADAS (OBLIGATORIO RESPETAR) ===',
+      '1. REGLA ESTRICTA DE ÁREA / CARRERA: La función principal del puesto DEBE pertenecer genuinamente a la misma carrera/área que los PUESTOS OBJETIVO y el CV del candidato. DESCARTAR (aplica: false) cualquier vacante de otra profesión ajena (ej. maestros, docentes, profesores, enfermería, logística/almacén, choferes, recepcionistas, auxiliares administrativos generales, contabilidad, ventas cuando no son el objetivo), aunque mencione herramientas genéricas como Microsoft Office, Excel, Word, PowerPoint o uso básico de computadora.',
+      `2. REGLA ESTRICTA DE AÑOS DE EXPERIENCIA: El candidato cuenta con ${this.profile.yearsOfExperience} año(s) de experiencia. DESCARTAR (aplica: false) si la vacante exige como mínimo estrictamente más de ${this.profile.yearsOfExperience} año(s) de experiencia (o exige nivel Senior/Gerencial incompatible), indicando en la razón cuántos años pide vs los ${this.profile.yearsOfExperience} configurados.`,
+      '3. DESCARTAR (aplica: false) si la vacante corresponde claramente a alguno de los ROLES A EXCLUIR:',
+      excludedRulesBlock,
+      ...(this.profile.networkKnowledgeScope
+        ? [`   Nota sobre redes: ${this.profile.networkKnowledgeScope}`]
+        : []),
+      `4. DESCARTAR (aplica: false) cualquier vacante presencial o híbrida ubicada fuera de: ${allowedLocationsText} ${remoteRule}.`,
+      `5. REGLA ESTRICTA DE SUELDO: Si la vacante publica sueldo mensual explícitamente inferior a ${this.profile.minVisibleSalary} MXN, DESCARTAR (aplica: false). Si el sueldo está entre ${this.profile.minVisibleSalary} y ${this.profile.expectedSalary - 1} MXN y cumple con el rol/área/ubicación/experiencia, INCLUIR (aplica: true) prefijando la razón exactamente con "[Sueldo $${Math.round(this.profile.minVisibleSalary / 1000)}k-$${Math.round(this.profile.expectedSalary / 1000)}k] ". Si es >= ${this.profile.expectedSalary} MXN o no publica sueldo, INCLUIR normalmente (aplica: true) si cumple con el rol/área/ubicación/experiencia.`,
+      '6. REGLA CUANDO FALTA DESCRIPCIÓN: NUNCA descartes (aplica: false) una vacante solo porque no tiene descripción o está vacía, SIEMPRE QUE el Título pertenezca al área de los PUESTOS OBJETIVO. Si el Título sí es compatible (o cercano) y falta descripción, márcala como aplica: true prefijando la razón con "[Sin descripción completa] ". Si el Título es claramente de otra carrera/profesión ajena (ej. Maestro, Docente, Chofer, Vendedor), DESCÁRTALA (aplica: false) por título incompatible.',
       '',
-      '=== ROLES OBJETIVO DE ALTA PRIORIDAD (aplica: true si coincide con el CV y ubicación) ===',
-      '- Soporte Técnico Nivel 2 / Help Desk Avanzado',
-      '- Infraestructura TI / Ingeniero de TI / Coordinador de TI',
-      '- Administrador de Servidores (Windows/Linux) o Base de Datos (PostgreSQL / SQL Server)',
-      '- Soporte / Administración de ERP Odoo o mantenimiento preventivo/correctivo TI',
-      '- Ubicación permitida únicamente: Celaya (Gto.), León (Gto.), Querétaro o modalidad 100% remota.',
+      '=== PUESTOS / ROLES OBJETIVO CONFIGURADOS ===',
+      targetRolesBlock,
+      `- Ubicación permitida: ${allowedLocationsText} ${remoteRule}.`,
       '',
       '=== VACANTE A EVALUAR ===',
       `Título: ${job.title}`,
       `Empresa: ${job.company}`,
       `Ubicación: ${job.location}`,
       `URL: ${job.url}`,
-      `Descripción:\n${job.description.slice(0, 6000)}`,
+      `Descripción disponible:\n${cleanDesc ? cleanDesc.slice(0, 6000) : 'Sin descripción extraída.'}`,
     ].join('\n');
 
     return this.withRetry(async () => {
@@ -164,11 +198,30 @@ export class AiService {
       }
 
       const parsed = JSON.parse(rawText) as JobEvaluationResult;
+      let aplica = Boolean(parsed.aplica);
+      let razon = parsed.razon?.trim() || 'Sin razón especificada';
+      let puntajeAjuste = Number.isFinite(parsed.puntajeAjuste) ? parsed.puntajeAjuste : 0;
+
+      // Guarda de seguridad: jamás permitir que una vacante sea descartada por falta de descripción
+      if (
+        missingDescription &&
+        !aplica &&
+        /sin descripci|falta.*descripci|no.*descripci|insuficiente.*informaci|no contiene detalles|descripci[oó]n vac[ií]a/i.test(
+          razon,
+        )
+      ) {
+        aplica = true;
+        razon = `[Sin descripción completa] Evaluada por título "${job.title}" para revisión manual.`;
+        puntajeAjuste = Math.max(puntajeAjuste, 65);
+      } else if (missingDescription && aplica && !razon.includes('[Sin descripción completa]')) {
+        razon = `[Sin descripción completa] ${razon}`;
+      }
+
       return {
-        aplica: Boolean(parsed.aplica),
-        razon: parsed.razon?.trim() || 'Sin razón especificada',
-        puntajeAjuste: Number.isFinite(parsed.puntajeAjuste) ? parsed.puntajeAjuste : 0,
-        rolDetectado: parsed.rolDetectado?.trim() || 'No especificado',
+        aplica,
+        razon,
+        puntajeAjuste,
+        rolDetectado: parsed.rolDetectado?.trim() || job.title,
       };
     });
   }
@@ -241,7 +294,7 @@ export class AiService {
       if (/\b(licencia de conducir|driver.?s? license|licencia vigente|conducir)\b/.test(label)) {
         return this.matchBooleanOption(options, this.profile.validDriversLicense);
       }
-      if (/\b(reubicar|relocat|traslad|cambiar de residencia|disponibilidad para viajar|leon|queretaro)\b/.test(label)) {
+      if (/\b(reubicar|relocat|traslad|cambiar de residencia|disponibilidad para viajar)\b/.test(label)) {
         return this.matchBooleanOption(options, true);
       }
       if (/\b(autorizad[oa] para trabajar|legally authorized|work in mexico|trabajar en mexico)\b/.test(label)) {

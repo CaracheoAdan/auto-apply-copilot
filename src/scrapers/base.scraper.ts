@@ -149,6 +149,18 @@ export abstract class BaseJobScraper {
     const page = existingPages[0] ?? (await context.newPage());
     page.setDefaultTimeout(15000);
 
+    this.interaction.setAbortHandler(async () => {
+      await context.close().catch(() => {});
+    });
+
     return { context, page };
+  }
+
+  /**
+   * Cierra el contexto del navegador limpiando el handler de aborto previo.
+   */
+  protected async closeBrowserSafely(context: BrowserContext): Promise<void> {
+    this.interaction.setAbortHandler(null);
+    await context.close().catch(() => {});
   }
 }

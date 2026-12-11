@@ -55,7 +55,7 @@ export class ComputrabajoScraper extends BaseJobScraper {
         `[Computrabajo] Sesión persistida correctamente en: ${this.getPlatformUserDataDir()}`,
       );
     } finally {
-      await context.close();
+      await this.closeBrowserSafely(context);
     }
   }
 
@@ -80,12 +80,12 @@ export class ComputrabajoScraper extends BaseJobScraper {
 
     try {
       for (const searchLocation of locations) {
-        if (stats.planned >= maxJobsToEvaluate) {
+        if (stats.planned >= maxJobsToEvaluate || this.interaction.isCancelled()) {
           break;
         }
 
         for (const query of this.config.searchQueries) {
-          if (stats.planned >= maxJobsToEvaluate) {
+          if (stats.planned >= maxJobsToEvaluate || this.interaction.isCancelled()) {
             break;
           }
 
@@ -94,7 +94,7 @@ export class ComputrabajoScraper extends BaseJobScraper {
           );
 
           for (let pageNumber = 1; pageNumber <= 3; pageNumber++) {
-            if (stats.planned >= maxJobsToEvaluate) {
+            if (stats.planned >= maxJobsToEvaluate || this.interaction.isCancelled()) {
               break;
             }
 
@@ -117,7 +117,7 @@ export class ComputrabajoScraper extends BaseJobScraper {
             }
 
             for (const card of cards) {
-              if (stats.planned >= maxJobsToEvaluate) {
+              if (stats.planned >= maxJobsToEvaluate || this.interaction.isCancelled()) {
                 break;
               }
               if (this.db.hasBeenProcessed(card.url, this.platform, card.jobId)) {
@@ -159,6 +159,9 @@ export class ComputrabajoScraper extends BaseJobScraper {
                   this.interaction.log(`  -> [DESCARTADA] ${evaluation.razon}`);
                 }
               } catch (error) {
+                if (this.interaction.isCancelled()) {
+                  break;
+                }
                 stats.errors += 1;
                 const msg = error instanceof Error ? error.message : String(error);
                 this.interaction.warn(`[Computrabajo Preview] Error en ${card.url}: ${msg}`);
@@ -172,7 +175,7 @@ export class ComputrabajoScraper extends BaseJobScraper {
 
       return stats;
     } finally {
-      await context.close();
+      await this.closeBrowserSafely(context);
     }
   }
 
@@ -228,7 +231,7 @@ export class ComputrabajoScraper extends BaseJobScraper {
       this.interaction.error(`[Computrabajo] Error al postular en ${jobUrl}: ${msg}`);
       return 'error';
     } finally {
-      await context.close();
+      await this.closeBrowserSafely(context);
     }
   }
 
@@ -248,12 +251,12 @@ export class ComputrabajoScraper extends BaseJobScraper {
       let processedApplications = 0;
 
       for (const searchLocation of this.config.searchLocations) {
-        if (processedApplications >= this.config.maxApplicationsPerRun) {
+        if (processedApplications >= this.config.maxApplicationsPerRun || this.interaction.isCancelled()) {
           break;
         }
 
         for (const query of this.config.searchQueries) {
-          if (processedApplications >= this.config.maxApplicationsPerRun) {
+          if (processedApplications >= this.config.maxApplicationsPerRun || this.interaction.isCancelled()) {
             break;
           }
 
@@ -262,7 +265,7 @@ export class ComputrabajoScraper extends BaseJobScraper {
           );
 
           for (let pageNumber = 1; pageNumber <= 3; pageNumber++) {
-            if (processedApplications >= this.config.maxApplicationsPerRun) {
+            if (processedApplications >= this.config.maxApplicationsPerRun || this.interaction.isCancelled()) {
               break;
             }
 
@@ -277,7 +280,7 @@ export class ComputrabajoScraper extends BaseJobScraper {
             }
 
             for (const card of cards) {
-              if (processedApplications >= this.config.maxApplicationsPerRun) {
+              if (processedApplications >= this.config.maxApplicationsPerRun || this.interaction.isCancelled()) {
                 break;
               }
               if (this.db.hasBeenProcessed(card.url, this.platform, card.jobId)) {
@@ -329,6 +332,9 @@ export class ComputrabajoScraper extends BaseJobScraper {
                   stats.skippedOrErrors += 1;
                 }
               } catch (error) {
+                if (this.interaction.isCancelled()) {
+                  break;
+                }
                 stats.skippedOrErrors += 1;
                 const msg = error instanceof Error ? error.message : String(error);
                 this.interaction.error(`[Computrabajo] Error en vacante ${card.url}: ${msg}`);
@@ -342,7 +348,7 @@ export class ComputrabajoScraper extends BaseJobScraper {
 
       return stats;
     } finally {
-      await context.close();
+      await this.closeBrowserSafely(context);
     }
   }
 

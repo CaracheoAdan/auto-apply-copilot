@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Bot automatizado de postulación a empleos (LinkedIn, Indeed, Computrabajo) con Playwright, Gemini 2.5 Flash, lectura de CV PDF, Panel Web y modo Human-in-the-loop",
+  "description": "Bot automatizado de postulación a empleos (LinkedIn, Indeed, Computrabajo) con Playwright, Gemini AI, lectura de CV PDF, Panel Web y modo Human-in-the-loop",
   "scripts": {
     "start": "tsx src/index.ts",
     "ui": "tsx src/index.ts --ui",

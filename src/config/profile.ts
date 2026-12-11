@@ -1,4 +1,5 @@
 import path from 'node:path';
+import type { DbService } from '../services/db.service.js';
 
 /**
  * Perfil profesional, ruta del CV y reglas estrictas de filtrado del candidato.
@@ -15,14 +16,17 @@ export interface CandidateProfile {
   state: string;
   country: string;
   relocationLocations: string[];
+  allowRemote: boolean;
   targetRoles: string[];
   excludedRoles: string[];
   networkKnowledgeScope: string;
+  customProfileNotes: string;
   education: string;
   experienceSummary: string;
   keySkills: string[];
   expectedSalary: number;
   minVisibleSalary: number;
+  yearsOfExperience: number;
   expectedSalaryText: string;
   immediateAvailability: boolean;
   validDriversLicense: boolean;
@@ -52,6 +56,14 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
   }
   const parsed = Number.parseInt(raw.trim(), 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function parseNonNegativeInt(raw: string | undefined, fallback: number): number {
+  if (!raw) {
+    return fallback;
+  }
+  const parsed = Number.parseInt(raw.trim(), 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
 function parseBoolean(raw: string | undefined, fallback: boolean): boolean {
@@ -101,6 +113,7 @@ export function getCandidateProfile(): CandidateProfile {
     18000,
   );
   const minVisibleSalary = parsePositiveInt(process.env.MIN_VISIBLE_SALARY, 15000);
+  const yearsOfExperience = parseNonNegativeInt(process.env.YEARS_OF_EXPERIENCE, 2);
   const expectedSalaryText =
     process.env.EXPECTED_SALARY_TEXT?.trim() ||
     process.env.SALARY_EXPECTATION_TEXT?.trim() ||
@@ -122,6 +135,7 @@ export function getCandidateProfile(): CandidateProfile {
       'León, Guanajuato',
       'Querétaro, Querétaro',
     ],
+    allowRemote: true,
     targetRoles: [
       'Soporte Técnico Nivel 2',
       'Infraestructura TI',
@@ -138,6 +152,7 @@ export function getCandidateProfile(): CandidateProfile {
     ],
     networkKnowledgeScope:
       'Conocimientos de redes básicos/operativos (TCP/IP, VLANs básicas, cableado, diagnóstico de conectividad), no de arquitectura avanzada de redes.',
+    customProfileNotes: '',
     education: 'Ingeniería en Sistemas Computacionales (TecNM Celaya)',
     experienceSummary:
       'Information Technology Engineer en Totebin Empaques y prácticas profesionales en TI en Gentherm, administrando infraestructura TI, servidores, soporte técnico Nivel 2, mantenimiento preventivo/correctivo, bases de datos (PostgreSQL, SQL Server) y ERP Odoo.',
@@ -153,6 +168,7 @@ export function getCandidateProfile(): CandidateProfile {
     ],
     expectedSalary,
     minVisibleSalary,
+    yearsOfExperience,
     expectedSalaryText,
     immediateAvailability: true,
     validDriversLicense: true,
@@ -180,7 +196,7 @@ export function getRuntimeConfig(): BotRuntimeConfig {
 
   return {
     geminiApiKey: process.env.GEMINI_API_KEY?.trim() ?? '',
-    geminiModel: process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash',
+    geminiModel: process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite',
     cvPath: path.resolve(process.env.CV_PATH?.trim() || './cv.pdf'),
     searchQueries: parseCommaList(
       process.env.SEARCH_QUERIES ?? process.env.SEARCH_KEYWORDS,
@@ -198,20 +214,108 @@ export function getRuntimeConfig(): BotRuntimeConfig {
 }
 
 /**
- * Construye un bloque estructurado con el perfil, restricciones estrictas y el texto real de cv.pdf.
+ * Combina la configuración base (.env + perfil) con las preferencias personalizadas
+ * guardadas en SQLite desde el Panel Web (puestos, ciudades/estados, exclusiones, salario).
+ */
+export function getEffectiveProfileAndConfig(db?: DbService): {
+  profile: CandidateProfile;
+  config: BotRuntimeConfig;
+  hasCustomSettings: boolean;
+} {
+  const profile = getCandidateProfile();
+  const config = getRuntimeConfig();
+
+  if (!db) {
+    return { profile, config, hasCustomSettings: false };
+  }
+
+  const saved = db.getUserSettings();
+  const hasCustomSettings = Object.keys(saved).length > 0;
+
+  if (saved.candidateName && saved.candidateName.trim().length > 0) {
+    const trimmed = saved.candidateName.trim();
+    const parts = trimmed.split(/\s+/);
+    profile.fullName = trimmed;
+    profile.firstName = parts.slice(0, Math.max(1, parts.length - 1)).join(' ');
+    profile.lastName = parts.length > 1 ? parts[parts.length - 1] ?? '' : '';
+  }
+
+  if (Array.isArray(saved.searchQueries) && saved.searchQueries.length > 0) {
+    const cleanQueries = saved.searchQueries.map((q) => q.trim()).filter((q) => q.length > 0);
+    if (cleanQueries.length > 0) {
+      config.searchQueries = cleanQueries;
+      profile.targetRoles = cleanQueries;
+    }
+  }
+
+  if (Array.isArray(saved.searchLocations) && saved.searchLocations.length > 0) {
+    const cleanLocs = saved.searchLocations.map((l) => l.trim()).filter((l) => l.length > 0);
+    if (cleanLocs.length > 0) {
+      config.searchLocations = cleanLocs;
+      profile.relocationLocations = cleanLocs;
+      profile.baseLocation = cleanLocs[0] ?? profile.baseLocation;
+    }
+  }
+
+  if (typeof saved.allowRemote === 'boolean') {
+    profile.allowRemote = saved.allowRemote;
+  }
+
+  if (Array.isArray(saved.excludedRoles)) {
+    profile.excludedRoles = saved.excludedRoles.map((r) => r.trim()).filter((r) => r.length > 0);
+  }
+
+  if (typeof saved.expectedSalary === 'number' && saved.expectedSalary > 0) {
+    profile.expectedSalary = Math.round(saved.expectedSalary);
+    profile.expectedSalaryText = `${profile.expectedSalary.toLocaleString('es-MX')} MXN mensuales brutos (negociable según prestaciones)`;
+  }
+
+  if (typeof saved.minVisibleSalary === 'number' && saved.minVisibleSalary > 0) {
+    profile.minVisibleSalary = Math.round(saved.minVisibleSalary);
+  }
+
+  if (
+    typeof saved.yearsOfExperience === 'number' &&
+    Number.isFinite(saved.yearsOfExperience) &&
+    saved.yearsOfExperience >= 0
+  ) {
+    profile.yearsOfExperience = Math.min(40, Math.round(saved.yearsOfExperience));
+  }
+
+  if (typeof saved.customProfileNotes === 'string' && saved.customProfileNotes.trim().length > 0) {
+    profile.customProfileNotes = saved.customProfileNotes.trim();
+    profile.experienceSummary = profile.customProfileNotes;
+    profile.networkKnowledgeScope = '';
+  } else if (Array.isArray(saved.excludedRoles)) {
+    // Si el usuario editó manualmente exclusiones (por ejemplo para otra carrera), limpiar notas rígidas de redes IT
+    profile.networkKnowledgeScope = '';
+  }
+
+  return { profile, config, hasCustomSettings };
+}
+
+/**
+ * Construye un bloque estructurado con el perfil, restricciones dinámicas y el texto real de cv.pdf.
  */
 export function buildProfileContextForAI(profile: CandidateProfile, cvText?: string): string {
+  const allowedPlaces = profile.relocationLocations.join(', ');
+  const remoteNote = profile.allowRemote ? ' (o modalidad 100% remota)' : '';
+  const excludedText =
+    profile.excludedRoles.length > 0
+      ? profile.excludedRoles.join(' | ')
+      : 'Ninguna exclusión rígida adicional fuera del ajuste con el CV y los puestos buscados.';
+
   const sections = [
     `CANDIDATO: ${profile.fullName}`,
     `UBICACIÓN BASE: ${profile.baseLocation}`,
-    `CIUDADES PERMITIDAS POR EL MOMENTO: Celaya (Guanajuato), León (Guanajuato) y Querétaro (o modalidad 100% remota).`,
-    `DISPONIBILIDAD DE TRASLADO/REUBICACIÓN: Sí, disponibilidad para reubicación o traslado a ${profile.relocationLocations.join(', ')}.`,
+    `ESTADOS / CIUDADES PERMITIDAS: ${allowedPlaces}${remoteNote}.`,
     `FORMACIÓN: ${profile.education}`,
-    `RESUMEN DE EXPERIENCIA: ${profile.experienceSummary}`,
-    `ALCANCE EN REDES: ${profile.networkKnowledgeScope}`,
-    `HABILIDADES CLAVE: ${profile.keySkills.join(', ')}`,
-    `ROLES OBJETIVO (ALTA PRIORIDAD): ${profile.targetRoles.join(' | ')}`,
-    `ROLES A DESCARTAR ESTRICTAMENTE: ${profile.excludedRoles.join(' | ')}`,
+    `AÑOS DE EXPERIENCIA REAL DEL CANDIDATO: ${profile.yearsOfExperience} año(s)`,
+    `RESUMEN / OBJETIVO DEL CANDIDATO: ${profile.experienceSummary}`,
+    ...(profile.networkKnowledgeScope ? [`ALCANCE EN REDES: ${profile.networkKnowledgeScope}`] : []),
+    ...(profile.customProfileNotes ? [`NOTAS DE CARRERA / PERFIL: ${profile.customProfileNotes}`] : []),
+    `ROLES / PUESTOS OBJETIVO: ${profile.targetRoles.join(' | ')}`,
+    `ROLES A DESCARTAR ESTRICTAMENTE: ${excludedText}`,
     `DATOS ESTÁNDAR: Pretensión salarial esperada para formularios: ${profile.expectedSalaryText} (${profile.expectedSalary} MXN mensuales). Rango mínimo para mostrar vacantes: desde ${profile.minVisibleSalary} MXN (si está entre ${profile.minVisibleSalary} y ${profile.expectedSalary} MXN, incluirla avisando el rango; si es menor a ${profile.minVisibleSalary} MXN, descartarla). Disponibilidad inmediata (${profile.immediateAvailability ? 'Sí' : 'No'}); licencia de conducir vigente (${profile.validDriversLicense ? 'Sí' : 'No'}); inglés ${profile.englishLevel}; autorizado para trabajar en México (${profile.workAuthorizationMexico ? 'Sí' : 'No'}).`,
   ];
 

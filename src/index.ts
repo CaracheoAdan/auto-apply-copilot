@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import fs from 'node:fs';
-import { getCandidateProfile, getRuntimeConfig } from './config/profile.js';
+import { getEffectiveProfileAndConfig, getRuntimeConfig } from './config/profile.js';
 import type { JobPlatform } from './scrapers/base.scraper.js';
 import { createScraper, SUPPORTED_PLATFORMS } from './scrapers/factory.js';
 import { startWebServer } from './server/web.server.js';
@@ -13,7 +13,7 @@ import { TerminalPrompt } from './utils/prompt.js';
 function printBanner(): void {
   console.log('\n==============================================================');
   console.log(' AUTO-APPLY COPILOT | LinkedIn + Indeed + Computrabajo');
-  console.log(' Playwright + Gemini 2.5 Flash + PDF + SQLite + Panel Web');
+  console.log(' Playwright + Gemini + PDF + SQLite + Panel Web');
   console.log('==============================================================');
 }
 
@@ -129,8 +129,7 @@ async function runLoginFlow(
   db: DbService,
   platform: JobPlatform,
 ): Promise<void> {
-  const config = getRuntimeConfig();
-  const profile = getCandidateProfile();
+  const { profile, config } = getEffectiveProfileAndConfig(db);
 
   if (!fs.existsSync(profile.cvPath)) {
     console.log(
@@ -149,8 +148,7 @@ async function runPreviewFlow(
   db: DbService,
   platforms: JobPlatform[],
 ): Promise<boolean> {
-  const config = getRuntimeConfig();
-  const profile = getCandidateProfile();
+  const { profile, config } = getEffectiveProfileAndConfig(db);
 
   if (!config.geminiApiKey || config.geminiApiKey === 'tu_api_key_de_google_ai_studio') {
     console.error('\n[Configuración incompleta] GEMINI_API_KEY no está definida en .env.');
@@ -182,8 +180,7 @@ async function runBotFlow(
   db: DbService,
   platforms: JobPlatform[],
 ): Promise<boolean> {
-  const config = getRuntimeConfig();
-  const profile = getCandidateProfile();
+  const { profile, config } = getEffectiveProfileAndConfig(db);
 
   if (!config.geminiApiKey || config.geminiApiKey === 'tu_api_key_de_google_ai_studio') {
     console.error('\n[Configuración incompleta] GEMINI_API_KEY no está definida en .env.');
@@ -199,6 +196,7 @@ async function runBotFlow(
   const interaction = new TerminalInteractionBridge(prompt);
 
   console.log(`\nCandidato : ${profile.fullName}`);
+  console.log(`Experiencia: ${profile.yearsOfExperience} año(s)`);
   console.log(`Ciudades  : ${config.searchLocations.join(' | ')}`);
   console.log(`CV PDF    : ${profile.cvPath} (${cvText.length} caracteres)`);
   console.log(

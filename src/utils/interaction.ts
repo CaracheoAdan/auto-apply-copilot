@@ -23,6 +23,8 @@ export interface InteractionBridge {
   warn(message: string): void;
   error(message: string): void;
   waitForUser(message: string, choices?: InteractionChoice[]): Promise<string>;
+  isCancelled(): boolean;
+  setAbortHandler(handler: (() => Promise<void> | void) | null): void;
 }
 
 /**
@@ -46,15 +48,25 @@ export class TerminalInteractionBridge implements InteractionBridge {
   async waitForUser(message: string, _choices?: InteractionChoice[]): Promise<string> {
     return this.prompt.waitForEnter(message);
   }
+
+  isCancelled(): boolean {
+    return false;
+  }
+
+  setAbortHandler(_handler: (() => Promise<void> | void) | null): void {
+    // En consola la interrupción se maneja vía SIGINT.
+  }
 }
 
 /**
- * Implementación para el Panel Web Local: acumula logs en memoria
- * y expone promesas pendientes que el usuario resuelve desde el navegador.
+ * Implementación para el Panel Web Local: acumula logs en memoria,
+ * soporta cancelación inmediata y expone promesas pendientes al navegador.
  */
 export class WebInteractionBridge implements InteractionBridge {
   private readonly logs: string[] = [];
   private readonly maxLogs = 300;
+  private cancelled = false;
+  private abortHandler: (() => Promise<void> | void) | null = null;
   private pending: {
     info: PendingInteraction;
     resolve: (value: string) => void;
@@ -76,7 +88,38 @@ export class WebInteractionBridge implements InteractionBridge {
     console.error(message);
   }
 
+  isCancelled(): boolean {
+    return this.cancelled;
+  }
+
+  setAbortHandler(handler: (() => Promise<void> | void) | null): void {
+    this.abortHandler = handler;
+  }
+
+  async requestCancel(): Promise<void> {
+    if (this.cancelled) {
+      return;
+    }
+    this.cancelled = true;
+    this.appendLog('\n[Usuario] Deteniendo tarea en curso...');
+    this.cancelPending('Tarea detenida por el usuario.');
+
+    const handler = this.abortHandler;
+    this.abortHandler = null;
+    if (handler) {
+      try {
+        await handler();
+      } catch {
+        // Ignorar errores al cerrar un contexto ya abortado.
+      }
+    }
+  }
+
   async waitForUser(message: string, choices?: InteractionChoice[]): Promise<string> {
+    if (this.cancelled) {
+      throw new Error('Tarea detenida por el usuario.');
+    }
+
     if (this.pending) {
       this.pending.reject(new Error('Reemplazada por una nueva solicitud de interacción.'));
       this.pending = null;

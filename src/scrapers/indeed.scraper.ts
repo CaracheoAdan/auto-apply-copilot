@@ -56,7 +56,7 @@ export class IndeedScraper extends BaseJobScraper {
         `[Indeed] Sesión persistida correctamente en: ${this.getPlatformUserDataDir()}`,
       );
     } finally {
-      await context.close();
+      await this.closeBrowserSafely(context);
     }
   }
 
@@ -81,12 +81,12 @@ export class IndeedScraper extends BaseJobScraper {
 
     try {
       for (const searchLocation of locations) {
-        if (stats.planned >= maxJobsToEvaluate) {
+        if (stats.planned >= maxJobsToEvaluate || this.interaction.isCancelled()) {
           break;
         }
 
         for (const query of this.config.searchQueries) {
-          if (stats.planned >= maxJobsToEvaluate) {
+          if (stats.planned >= maxJobsToEvaluate || this.interaction.isCancelled()) {
             break;
           }
 
@@ -95,7 +95,7 @@ export class IndeedScraper extends BaseJobScraper {
           );
 
           for (let pageIdx = 0; pageIdx < 3; pageIdx++) {
-            if (stats.planned >= maxJobsToEvaluate) {
+            if (stats.planned >= maxJobsToEvaluate || this.interaction.isCancelled()) {
               break;
             }
 
@@ -115,7 +115,7 @@ export class IndeedScraper extends BaseJobScraper {
             }
 
             for (const card of cards) {
-              if (stats.planned >= maxJobsToEvaluate) {
+              if (stats.planned >= maxJobsToEvaluate || this.interaction.isCancelled()) {
                 break;
               }
               if (this.db.hasBeenProcessed(card.url, this.platform, card.jobId)) {
@@ -162,6 +162,9 @@ export class IndeedScraper extends BaseJobScraper {
                   this.interaction.log(`  -> [DESCARTADA] ${evaluation.razon}`);
                 }
               } catch (error) {
+                if (this.interaction.isCancelled()) {
+                  break;
+                }
                 stats.errors += 1;
                 const msg = error instanceof Error ? error.message : String(error);
                 this.interaction.warn(`[Indeed Preview] Error en ${card.url}: ${msg}`);
@@ -175,7 +178,7 @@ export class IndeedScraper extends BaseJobScraper {
 
       return stats;
     } finally {
-      await context.close();
+      await this.closeBrowserSafely(context);
     }
   }
 
@@ -238,7 +241,7 @@ export class IndeedScraper extends BaseJobScraper {
       this.interaction.error(`[Indeed] Error al postular en ${jobUrl}: ${msg}`);
       return 'error';
     } finally {
-      await context.close();
+      await this.closeBrowserSafely(context);
     }
   }
 
@@ -258,12 +261,12 @@ export class IndeedScraper extends BaseJobScraper {
       let processedApplications = 0;
 
       for (const searchLocation of this.config.searchLocations) {
-        if (processedApplications >= this.config.maxApplicationsPerRun) {
+        if (processedApplications >= this.config.maxApplicationsPerRun || this.interaction.isCancelled()) {
           break;
         }
 
         for (const query of this.config.searchQueries) {
-          if (processedApplications >= this.config.maxApplicationsPerRun) {
+          if (processedApplications >= this.config.maxApplicationsPerRun || this.interaction.isCancelled()) {
             break;
           }
 
@@ -272,7 +275,7 @@ export class IndeedScraper extends BaseJobScraper {
           );
 
           for (let pageIdx = 0; pageIdx < 3; pageIdx++) {
-            if (processedApplications >= this.config.maxApplicationsPerRun) {
+            if (processedApplications >= this.config.maxApplicationsPerRun || this.interaction.isCancelled()) {
               break;
             }
 
@@ -292,7 +295,7 @@ export class IndeedScraper extends BaseJobScraper {
             }
 
             for (const card of cards) {
-              if (processedApplications >= this.config.maxApplicationsPerRun) {
+              if (processedApplications >= this.config.maxApplicationsPerRun || this.interaction.isCancelled()) {
                 break;
               }
               if (this.db.hasBeenProcessed(card.url, this.platform, card.jobId)) {
@@ -348,6 +351,9 @@ export class IndeedScraper extends BaseJobScraper {
                   stats.skippedOrErrors += 1;
                 }
               } catch (error) {
+                if (this.interaction.isCancelled()) {
+                  break;
+                }
                 stats.skippedOrErrors += 1;
                 const msg = error instanceof Error ? error.message : String(error);
                 this.interaction.error(`[Indeed] Error en vacante ${card.url}: ${msg}`);
@@ -361,7 +367,7 @@ export class IndeedScraper extends BaseJobScraper {
 
       return stats;
     } finally {
-      await context.close();
+      await this.closeBrowserSafely(context);
     }
   }
 

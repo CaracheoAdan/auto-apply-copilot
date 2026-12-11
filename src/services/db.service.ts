@@ -21,8 +21,22 @@ export interface ApplicationRecord {
   score: number;
   role_detected: string | null;
   description_snippet: string | null;
+  applied_at: string | null;
+  notes: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface UserBotSettings {
+  candidateName?: string;
+  searchQueries?: string[];
+  searchLocations?: string[];
+  allowRemote?: boolean;
+  excludedRoles?: string[];
+  expectedSalary?: number;
+  minVisibleSalary?: number;
+  yearsOfExperience?: number;
+  customProfileNotes?: string;
 }
 
 export interface NewApplicationRecord {
@@ -96,6 +110,12 @@ export class DbService {
         last_login_at TEXT NOT NULL,
         user_data_dir TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS bot_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+      );
     `);
   }
 
@@ -114,6 +134,8 @@ export class DbService {
         score INTEGER NOT NULL DEFAULT 0,
         role_detected TEXT,
         description_snippet TEXT,
+        applied_at TEXT,
+        notes TEXT,
         created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
         updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
       );
@@ -134,6 +156,12 @@ export class DbService {
     }
     if (!columns.includes('description_snippet')) {
       this.db.exec('ALTER TABLE applications ADD COLUMN description_snippet TEXT');
+    }
+    if (!columns.includes('applied_at')) {
+      this.db.exec('ALTER TABLE applications ADD COLUMN applied_at TEXT');
+    }
+    if (!columns.includes('notes')) {
+      this.db.exec('ALTER TABLE applications ADD COLUMN notes TEXT');
     }
   }
 
@@ -207,11 +235,12 @@ export class DbService {
     const stmt = this.db.prepare(`
       INSERT INTO applications (
         platform, job_id, url, title, company, location, status, reason,
-        score, role_detected, description_snippet
+        score, role_detected, description_snippet, applied_at
       )
       VALUES (
         @platform, @jobId, @url, @title, @company, @location, @status, @reason,
-        @score, @roleDetected, @descriptionSnippet
+        @score, @roleDetected, @descriptionSnippet,
+        CASE WHEN @status = 'enviada' THEN datetime('now', 'localtime') ELSE NULL END
       )
       ON CONFLICT(url) DO UPDATE SET
         platform = excluded.platform,
@@ -224,6 +253,10 @@ export class DbService {
         score = CASE WHEN excluded.score > 0 THEN excluded.score ELSE applications.score END,
         role_detected = COALESCE(excluded.role_detected, applications.role_detected),
         description_snippet = COALESCE(excluded.description_snippet, applications.description_snippet),
+        applied_at = CASE
+          WHEN excluded.status = 'enviada' THEN COALESCE(applications.applied_at, datetime('now', 'localtime'))
+          ELSE applications.applied_at
+        END,
         updated_at = datetime('now', 'localtime')
     `);
 
@@ -248,22 +281,33 @@ export class DbService {
   updateStatus(url: string, status: ApplicationStatus, reason?: string): void {
     if (reason !== undefined) {
       this.db
-        .prepare<[ApplicationStatus, string, string]>(
+        .prepare<[ApplicationStatus, string, ApplicationStatus, string]>(
           `UPDATE applications
-           SET status = ?, reason = ?, updated_at = datetime('now', 'localtime')
+           SET status = ?,
+               reason = ?,
+               applied_at = CASE
+                 WHEN ? = 'enviada' THEN COALESCE(applied_at, datetime('now', 'localtime'))
+                 ELSE applied_at
+               END,
+               updated_at = datetime('now', 'localtime')
            WHERE url = ?`,
         )
-        .run(status, reason, url);
+        .run(status, reason, status, url);
       return;
     }
 
     this.db
-      .prepare<[ApplicationStatus, string]>(
+      .prepare<[ApplicationStatus, ApplicationStatus, string]>(
         `UPDATE applications
-         SET status = ?, updated_at = datetime('now', 'localtime')
+         SET status = ?,
+             applied_at = CASE
+               WHEN ? = 'enviada' THEN COALESCE(applied_at, datetime('now', 'localtime'))
+               ELSE applied_at
+             END,
+             updated_at = datetime('now', 'localtime')
          WHERE url = ?`,
       )
-      .run(status, url);
+      .run(status, status, url);
   }
 
   /**
@@ -272,29 +316,50 @@ export class DbService {
   updateStatusById(id: number, status: ApplicationStatus, reason?: string): void {
     if (reason !== undefined) {
       this.db
-        .prepare<[ApplicationStatus, string, number]>(
+        .prepare<[ApplicationStatus, string, ApplicationStatus, number]>(
           `UPDATE applications
-           SET status = ?, reason = ?, updated_at = datetime('now', 'localtime')
+           SET status = ?,
+               reason = ?,
+               applied_at = CASE
+                 WHEN ? = 'enviada' THEN COALESCE(applied_at, datetime('now', 'localtime'))
+                 ELSE applied_at
+               END,
+               updated_at = datetime('now', 'localtime')
            WHERE id = ?`,
         )
-        .run(status, reason, id);
+        .run(status, reason, status, id);
       return;
     }
 
     this.db
-      .prepare<[ApplicationStatus, number]>(
+      .prepare<[ApplicationStatus, ApplicationStatus, number]>(
         `UPDATE applications
-         SET status = ?, updated_at = datetime('now', 'localtime')
+         SET status = ?,
+             applied_at = CASE
+               WHEN ? = 'enviada' THEN COALESCE(applied_at, datetime('now', 'localtime'))
+               ELSE applied_at
+             END,
+             updated_at = datetime('now', 'localtime')
          WHERE id = ?`,
       )
-      .run(status, id);
+      .run(status, status, id);
+  }
+
+  updateNotesById(id: number, notes: string): void {
+    this.db
+      .prepare<[string, number]>(
+        `UPDATE applications
+         SET notes = ?, updated_at = datetime('now', 'localtime')
+         WHERE id = ?`,
+      )
+      .run(notes, id);
   }
 
   getApplicationById(id: number): ApplicationRecord | undefined {
     return this.db
       .prepare<[number], ApplicationRecord>(
         `SELECT id, platform, job_id, url, title, company, location, status, reason,
-                score, role_detected, description_snippet, created_at, updated_at
+                score, role_detected, description_snippet, applied_at, notes, created_at, updated_at
          FROM applications
          WHERE id = ?
          LIMIT 1`,
@@ -326,10 +391,10 @@ export class DbService {
     return this.db
       .prepare<Array<string | number>, ApplicationRecord>(
         `SELECT id, platform, job_id, url, title, company, location, status, reason,
-                score, role_detected, description_snippet, created_at, updated_at
+                score, role_detected, description_snippet, applied_at, notes, created_at, updated_at
          FROM applications
          ${whereClause}
-         ORDER BY updated_at DESC, id DESC
+         ORDER BY COALESCE(applied_at, updated_at) DESC, id DESC
          LIMIT ?`,
       )
       .all(...params);
@@ -422,6 +487,43 @@ export class DbService {
         'SELECT platform, last_login_at, user_data_dir FROM platform_sessions ORDER BY platform ASC',
       )
       .all();
+  }
+
+  getUserSettings(): UserBotSettings {
+    const row = this.db
+      .prepare<[string], { value: string }>(
+        'SELECT value FROM bot_settings WHERE key = ? LIMIT 1',
+      )
+      .get('profile_and_search');
+
+    if (!row?.value) {
+      return {};
+    }
+
+    try {
+      const parsed = JSON.parse(row.value) as UserBotSettings;
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  saveUserSettings(settings: UserBotSettings): UserBotSettings {
+    const json = JSON.stringify(settings);
+    this.db
+      .prepare<[string, string]>(
+        `INSERT INTO bot_settings (key, value, updated_at)
+         VALUES (?, ?, datetime('now', 'localtime'))
+         ON CONFLICT(key) DO UPDATE SET
+           value = excluded.value,
+           updated_at = datetime('now', 'localtime')`,
+      )
+      .run('profile_and_search', json);
+    return settings;
+  }
+
+  clearUserSettings(): void {
+    this.db.prepare<[string]>('DELETE FROM bot_settings WHERE key = ?').run('profile_and_search');
   }
 
   getRecentApplications(limit = 15): ApplicationRecord[] {

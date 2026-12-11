@@ -3,19 +3,19 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getCandidateProfile, getRuntimeConfig } from '../config/profile.js';
+import { getEffectiveProfileAndConfig } from '../config/profile.js';
 import type { JobPlatform } from '../scrapers/base.scraper.js';
 import { createScraper, SUPPORTED_PLATFORMS } from '../scrapers/factory.js';
 import { AiService } from '../services/ai.service.js';
 import { CvService } from '../services/cv.service.js';
-import type { ApplicationStatus, DbService } from '../services/db.service.js';
+import type { ApplicationStatus, DbService, UserBotSettings } from '../services/db.service.js';
 import { WebInteractionBridge } from '../utils/interaction.js';
 
 interface ActiveTaskState {
   id: string;
   kind: 'login' | 'preview' | 'apply';
   label: string;
-  status: 'running' | 'completed' | 'error';
+  status: 'running' | 'completed' | 'cancelled' | 'error';
   startedAt: string;
   finishedAt?: string;
   error?: string;
@@ -67,6 +67,21 @@ function sendJson(res: http.ServerResponse, statusCode: number, payload: unknown
     'Cache-Control': 'no-store',
   });
   res.end(body);
+}
+
+function csvCell(value: unknown): string {
+  const str = String(value ?? '').replace(/\r?\n/g, ' ');
+  return `"${str.replace(/"/g, '""')}"`;
+}
+
+function sanitizeStringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+  return value
+    .filter((item): item is string => typeof item === 'string')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
 }
 
 async function readBodyBuffer(req: http.IncomingMessage, maxBytes: number): Promise<Buffer> {
@@ -126,7 +141,7 @@ export async function startWebServer(deps: {
     fullText: string;
     error?: string;
   }> {
-    const profile = getCandidateProfile();
+    const { profile } = getEffectiveProfileAndConfig(db);
     if (!fs.existsSync(profile.cvPath)) {
       cachedCv = null;
       return {
@@ -211,11 +226,23 @@ export async function startWebServer(deps: {
 
     void runner(bridge)
       .then(() => {
+        if (bridge.isCancelled()) {
+          task.status = 'cancelled';
+          task.finishedAt = new Date().toISOString();
+          bridge.log(`\n[Tarea detenida] ${label}`);
+          return;
+        }
         task.status = 'completed';
         task.finishedAt = new Date().toISOString();
         bridge.log(`\n[Tarea finalizada] ${label}`);
       })
       .catch((error: unknown) => {
+        if (bridge.isCancelled()) {
+          task.status = 'cancelled';
+          task.finishedAt = new Date().toISOString();
+          bridge.log(`\n[Tarea detenida] ${label}`);
+          return;
+        }
         const msg = error instanceof Error ? error.message : String(error);
         task.status = 'error';
         task.error = msg;
@@ -286,13 +313,12 @@ export async function startWebServer(deps: {
 
       // 2. Estado completo del Dashboard
       if (method === 'GET' && pathname === '/api/state') {
-        const config = getRuntimeConfig();
-        const profile = getCandidateProfile();
+        const { profile, config, hasCustomSettings } = getEffectiveProfileAndConfig(db);
         const cv = await getCvSnapshot();
         const sessions = db.getPlatformSessions();
         const statsByPlatform = db.getStatsByPlatform();
         const totals = db.getStats();
-        const applications = db.getApplications({ limit: 150 });
+        const applications = db.getApplications({ limit: 250 });
 
         const geminiConfigured = Boolean(
           config.geminiApiKey && config.geminiApiKey !== 'tu_api_key_de_google_ai_studio',
@@ -312,10 +338,15 @@ export async function startWebServer(deps: {
             geminiModel: config.geminiModel,
             searchQueries: config.searchQueries,
             searchLocations: config.searchLocations,
+            allowRemote: profile.allowRemote,
+            excludedRoles: profile.excludedRoles,
             maxApplicationsPerRun: config.maxApplicationsPerRun,
             expectedSalary: profile.expectedSalary,
             minVisibleSalary: profile.minVisibleSalary,
+            yearsOfExperience: profile.yearsOfExperience,
             candidateName: profile.fullName,
+            customProfileNotes: profile.customProfileNotes,
+            hasCustomSettings,
           },
           statsByPlatform,
           totals,
@@ -337,9 +368,107 @@ export async function startWebServer(deps: {
         return;
       }
 
+      // 2b. Leer, guardar o restablecer configuración personalizada (puestos, estados/ciudades, carrera)
+      if (method === 'GET' && pathname === '/api/settings') {
+        const { profile, config, hasCustomSettings } = getEffectiveProfileAndConfig(db);
+        sendJson(res, 200, {
+          hasCustomSettings,
+          settings: {
+            candidateName: profile.fullName,
+            searchQueries: config.searchQueries,
+            searchLocations: config.searchLocations,
+            allowRemote: profile.allowRemote,
+            excludedRoles: profile.excludedRoles,
+            expectedSalary: profile.expectedSalary,
+            minVisibleSalary: profile.minVisibleSalary,
+            yearsOfExperience: profile.yearsOfExperience,
+            customProfileNotes: profile.customProfileNotes,
+          },
+        });
+        return;
+      }
+
+      if (method === 'PUT' && pathname === '/api/settings') {
+        const body = await readJsonBody<{
+          candidateName?: unknown;
+          searchQueries?: unknown;
+          searchLocations?: unknown;
+          allowRemote?: unknown;
+          excludedRoles?: unknown;
+          expectedSalary?: unknown;
+          minVisibleSalary?: unknown;
+          yearsOfExperience?: unknown;
+          customProfileNotes?: unknown;
+        }>(req);
+
+        const nextQueries = sanitizeStringArray(body.searchQueries);
+        const nextLocations = sanitizeStringArray(body.searchLocations);
+        const nextExcluded = sanitizeStringArray(body.excludedRoles);
+
+        if (nextQueries && nextQueries.length === 0) {
+          sendJson(res, 400, { error: 'Agrega al menos un puesto o palabra clave para buscar.' });
+          return;
+        }
+        if (nextLocations && nextLocations.length === 0) {
+          sendJson(res, 400, { error: 'Agrega al menos una ciudad o estado donde buscar.' });
+          return;
+        }
+
+        const existing = db.getUserSettings();
+        const updated: UserBotSettings = {
+          ...existing,
+          ...(typeof body.candidateName === 'string' && body.candidateName.trim().length > 0
+            ? { candidateName: body.candidateName.trim() }
+            : {}),
+          ...(nextQueries ? { searchQueries: nextQueries } : {}),
+          ...(nextLocations ? { searchLocations: nextLocations } : {}),
+          ...(typeof body.allowRemote === 'boolean' ? { allowRemote: body.allowRemote } : {}),
+          ...(nextExcluded !== undefined ? { excludedRoles: nextExcluded } : {}),
+          ...(typeof body.expectedSalary === 'number' && body.expectedSalary > 0
+            ? { expectedSalary: Math.round(body.expectedSalary) }
+            : {}),
+          ...(typeof body.minVisibleSalary === 'number' && body.minVisibleSalary > 0
+            ? { minVisibleSalary: Math.round(body.minVisibleSalary) }
+            : {}),
+          ...(typeof body.yearsOfExperience === 'number' &&
+          Number.isFinite(body.yearsOfExperience) &&
+          body.yearsOfExperience >= 0
+            ? { yearsOfExperience: Math.min(40, Math.round(body.yearsOfExperience)) }
+            : {}),
+          ...(typeof body.customProfileNotes === 'string'
+            ? { customProfileNotes: body.customProfileNotes.trim() }
+            : {}),
+        };
+
+        db.saveUserSettings(updated);
+        const effective = getEffectiveProfileAndConfig(db);
+        sendJson(res, 200, {
+          ok: true,
+          hasCustomSettings: effective.hasCustomSettings,
+          settings: {
+            candidateName: effective.profile.fullName,
+            searchQueries: effective.config.searchQueries,
+            searchLocations: effective.config.searchLocations,
+            allowRemote: effective.profile.allowRemote,
+            excludedRoles: effective.profile.excludedRoles,
+            expectedSalary: effective.profile.expectedSalary,
+            minVisibleSalary: effective.profile.minVisibleSalary,
+            yearsOfExperience: effective.profile.yearsOfExperience,
+            customProfileNotes: effective.profile.customProfileNotes,
+          },
+        });
+        return;
+      }
+
+      if (method === 'DELETE' && pathname === '/api/settings') {
+        db.clearUserSettings();
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
       // 3. Subir cv.pdf directo desde el navegador
       if (method === 'POST' && pathname === '/api/cv') {
-        const profile = getCandidateProfile();
+        const { profile } = getEffectiveProfileAndConfig(db);
         const buf = await readBodyBuffer(req, 15 * 1024 * 1024);
 
         if (buf.length < 5 || !buf.subarray(0, 5).equals(Buffer.from('%PDF-'))) {
@@ -386,8 +515,7 @@ export async function startWebServer(deps: {
         }
 
         const platform = body.platform;
-        const config = getRuntimeConfig();
-        const profile = getCandidateProfile();
+        const { profile, config } = getEffectiveProfileAndConfig(db);
 
         const task = launchBackgroundTask('login', `Login manual en ${platform}`, async (bridge) => {
           const ai = new AiService(config.geminiApiKey, config.geminiModel, profile);
@@ -411,8 +539,7 @@ export async function startWebServer(deps: {
           return;
         }
 
-        const config = getRuntimeConfig();
-        const profile = getCandidateProfile();
+        const { profile, config } = getEffectiveProfileAndConfig(db);
         if (!config.geminiApiKey || config.geminiApiKey === 'tu_api_key_de_google_ai_studio') {
           sendJson(res, 400, {
             error: 'GEMINI_API_KEY no está configurada en .env.',
@@ -456,6 +583,9 @@ export async function startWebServer(deps: {
           async (bridge) => {
             const ai = new AiService(config.geminiApiKey, config.geminiModel, profile, cv.fullText);
             for (const platform of platforms) {
+              if (bridge.isCancelled()) {
+                break;
+              }
               bridge.log(`\n=== Iniciando Vista Previa en ${platform.toUpperCase()} ===`);
               const scraper = createScraper(platform, {
                 profile,
@@ -494,8 +624,7 @@ export async function startWebServer(deps: {
           return;
         }
 
-        const config = getRuntimeConfig();
-        const profile = getCandidateProfile();
+        const { profile, config } = getEffectiveProfileAndConfig(db);
         if (!config.geminiApiKey || config.geminiApiKey === 'tu_api_key_de_google_ai_studio') {
           sendJson(res, 400, { error: 'GEMINI_API_KEY no está configurada en .env.' });
           return;
@@ -540,8 +669,7 @@ export async function startWebServer(deps: {
           return;
         }
 
-        const config = getRuntimeConfig();
-        const profile = getCandidateProfile();
+        const { profile, config } = getEffectiveProfileAndConfig(db);
         if (!config.geminiApiKey || config.geminiApiKey === 'tu_api_key_de_google_ai_studio') {
           sendJson(res, 400, { error: 'GEMINI_API_KEY no está configurada en .env.' });
           return;
@@ -574,6 +702,9 @@ export async function startWebServer(deps: {
           async (bridge) => {
             const ai = new AiService(config.geminiApiKey, config.geminiModel, profile, cv.fullText);
             for (const record of planned) {
+              if (bridge.isCancelled()) {
+                break;
+              }
               if (!isJobPlatform(record.platform)) {
                 continue;
               }
@@ -600,17 +731,86 @@ export async function startWebServer(deps: {
         return;
       }
 
-      // 8. Actualizar estado manualmente en SQLite
+      // 8. Exportar historial / Mis Postulaciones en CSV (UTF-8 con BOM para Excel)
+      if (method === 'GET' && pathname === '/api/applications/export.csv') {
+        const statusParam = parsedUrl.searchParams.get('status');
+        const statusFilter = isApplicationStatus(statusParam) ? statusParam : undefined;
+        const rows = db.getApplications({ status: statusFilter, limit: 1000 });
+
+        const headers = [
+          'Fecha Postulación',
+          'Fecha Registro',
+          'Plataforma',
+          'Estado',
+          'Puesto',
+          'Empresa',
+          'Ubicación',
+          'Ajuste IA',
+          'Rol Detectado',
+          'Notas',
+          'Análisis IA',
+          'URL',
+        ];
+
+        const lines = [headers.map(csvCell).join(',')];
+        for (const r of rows) {
+          lines.push(
+            [
+              r.applied_at ?? '',
+              r.created_at,
+              r.platform,
+              r.status,
+              r.title,
+              r.company,
+              r.location ?? '',
+              r.score,
+              r.role_detected ?? '',
+              r.notes ?? '',
+              r.reason ?? '',
+              r.url,
+            ]
+              .map(csvCell)
+              .join(','),
+          );
+        }
+
+        const csvBody = `\uFEFF${lines.join('\r\n')}`;
+        res.writeHead(200, {
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="mis-postulaciones.csv"',
+          'Cache-Control': 'no-store',
+        });
+        res.end(csvBody);
+        return;
+      }
+
+      // 8b. Actualizar estado y/o notas manualmente en SQLite
       const patchMatch = pathname.match(/^\/api\/applications\/(\d+)$/);
       if (method === 'PATCH' && patchMatch && patchMatch[1]) {
         const appId = Number.parseInt(patchMatch[1], 10);
-        const body = await readJsonBody<{ status?: unknown; reason?: unknown }>(req);
-        if (!isApplicationStatus(body.status)) {
-          sendJson(res, 400, { error: 'Estado inválido.' });
+        const body = await readJsonBody<{ status?: unknown; reason?: unknown; notes?: unknown }>(req);
+
+        const hasStatus = body.status !== undefined;
+        const hasNotes = typeof body.notes === 'string';
+
+        if (!hasStatus && !hasNotes) {
+          sendJson(res, 400, { error: 'Debes enviar status o notes para actualizar.' });
           return;
         }
-        const reason = typeof body.reason === 'string' ? body.reason : undefined;
-        db.updateStatusById(appId, body.status, reason);
+
+        if (hasStatus) {
+          if (!isApplicationStatus(body.status)) {
+            sendJson(res, 400, { error: 'Estado inválido.' });
+            return;
+          }
+          const reason = typeof body.reason === 'string' ? body.reason : undefined;
+          db.updateStatusById(appId, body.status, reason);
+        }
+
+        if (hasNotes) {
+          db.updateNotesById(appId, (body.notes as string).trim());
+        }
+
         sendJson(res, 200, { ok: true });
         return;
       }
@@ -628,6 +828,19 @@ export async function startWebServer(deps: {
           sendJson(res, 400, { error: 'No hay ningún aviso pendiente por responder.' });
           return;
         }
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      // 10. Detener tarea en ejecución inmediatamente
+      if (method === 'POST' && pathname === '/api/task/stop') {
+        if (!activeTask || activeTask.status !== 'running') {
+          sendJson(res, 400, { error: 'No hay ninguna tarea en ejecución para detener.' });
+          return;
+        }
+        await activeTask.bridge.requestCancel();
+        activeTask.status = 'cancelled';
+        activeTask.finishedAt = new Date().toISOString();
         sendJson(res, 200, { ok: true });
         return;
       }

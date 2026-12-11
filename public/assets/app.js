@@ -2,14 +2,23 @@ let currentState = null;
 let hasLoadedOnce = false;
 let platformFilter = 'all';
 let statusFilter = 'planeada';
+let viewMode = 'cards';
 let searchQuery = '';
 let lastPromptId = null;
 let consoleCollapsed = false;
+let lastLocationsKey = '';
+const expandedJobIds = new Set();
+
+let draftSettings = {
+  queries: [],
+  locations: [],
+  excluded: [],
+};
 
 const PLATFORM_LABELS = {
   linkedin: 'LinkedIn',
-  indeed: 'Indeed México',
-  computrabajo: 'Computrabajo México',
+  indeed: 'Indeed MX',
+  computrabajo: 'Computrabajo',
 };
 
 function showToast(msg, variant = 'info') {
@@ -37,10 +46,53 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
+function companyInitials(company) {
+  const cleaned = String(company || 'EM')
+    .replace(/[^a-zA-ZÀ-ÿ0-9\s]/g, ' ')
+    .trim();
+  const words = cleaned.split(/\s+/).filter(Boolean);
+  if (words.length === 0) return 'EM';
+  if (words.length === 1) return words[0].slice(0, 2).toUpperCase();
+  return `${words[0][0] || ''}${words[1][0] || ''}`.toUpperCase();
+}
+
+function cleanLocationLabel(location) {
+  const raw = String(location || '').trim();
+  if (!raw) return 'Sin ubicación';
+  const primary = raw.split('·')[0].trim();
+  return primary || raw;
+}
+
+function renderScoreRing(score) {
+  const safe = Math.max(0, Math.min(100, Number(score || 0)));
+  const radius = 19;
+  const circumference = 2 * Math.PI * radius;
+  const offset = circumference - (safe / 100) * circumference;
+  const tier = safe >= 80 ? 'high' : safe >= 55 ? 'mid' : 'low';
+
+  return `
+    <div class="score-ring-wrap" title="Compatibilidad evaluada por Gemini: ${safe}/100">
+      <svg width="46" height="46" viewBox="0 0 46 46" aria-hidden="true">
+        <circle class="score-ring-bg" cx="23" cy="23" r="${radius}"></circle>
+        <circle
+          class="score-ring-fg ${tier}"
+          cx="23"
+          cy="23"
+          r="${radius}"
+          stroke-dasharray="${circumference.toFixed(2)}"
+          stroke-dashoffset="${offset.toFixed(2)}"
+        ></circle>
+      </svg>
+      <span class="score-ring-num tabular">${safe}</span>
+    </div>
+  `;
+}
+
 function renderSkeletons() {
   const jobsList = document.getElementById('jobsList');
   if (!jobsList) return;
-  jobsList.innerHTML = [1, 2, 3]
+  jobsList.className = 'jobs-grid';
+  jobsList.innerHTML = [1, 2, 3, 4]
     .map(
       () => `
       <div class="skeleton-card" aria-hidden="true">
@@ -64,8 +116,248 @@ async function fetchState() {
     hasLoadedOnce = true;
     render();
   } catch {
-    // Si hay una desconexión breve del servidor, se reintenta en el siguiente intervalo.
+    // Reintentar en el siguiente ciclo de polling.
   }
+}
+
+function renderPreviewLocations(locations) {
+  const container = document.getElementById('previewLocationsRow');
+  if (!container) return;
+
+  const list = Array.isArray(locations) && locations.length > 0 ? locations : ['Celaya, Guanajuato'];
+  const nextKey = JSON.stringify(list);
+  if (nextKey === lastLocationsKey && container.children.length > 0) {
+    return;
+  }
+
+  const prevSelected = new Set(
+    Array.from(container.querySelectorAll('input[name="previewLocation"]:checked')).map(
+      (el) => el.value,
+    ),
+  );
+  const keepPreviousSelection = lastLocationsKey !== '';
+  lastLocationsKey = nextKey;
+
+  container.innerHTML = list
+    .map((loc) => {
+      const checked = !keepPreviousSelection || prevSelected.has(loc) ? 'checked' : '';
+      const shortLabel = loc.split(',')[0].trim() || loc;
+      return `
+        <label class="toggle-pill" title="${escapeHtml(loc)}">
+          <input type="checkbox" name="previewLocation" value="${escapeHtml(loc)}" ${checked} />
+          <span><i class="toggle-dot"></i>${escapeHtml(shortLabel)}</span>
+        </label>
+      `;
+    })
+    .join('');
+}
+
+function renderJobsCards(filtered, isRunning) {
+  const jobsList = document.getElementById('jobsList');
+  jobsList.className = 'jobs-grid';
+
+  jobsList.innerHTML = filtered
+    .map((job) => {
+      const statusClass =
+        job.status === 'enviada'
+          ? 'ok'
+          : job.status === 'planeada'
+            ? 'info'
+            : job.status === 'lista_para_validar'
+              ? 'warn'
+              : 'err';
+      const score = Math.max(0, Math.min(100, Number(job.score || 0)));
+      const rawReason = job.reason || '';
+      const salaryMatch = rawReason.match(/\[(Sueldo [^\]]+)\]/);
+      const noDescBadge = rawReason.includes('[Sin descripción completa]');
+      const cleanReason = rawReason
+        .replace(/\[Sueldo [^\]]+\]\s*/g, '')
+        .replace('[Sin descripción completa] ', '')
+        .trim();
+
+      const cleanLoc = cleanLocationLabel(job.location);
+      const isExpanded = expandedJobIds.has(job.id);
+      const appliedStamp = job.applied_at
+        ? `<span class="applied-stamp tabular">· Postulado ${escapeHtml(job.applied_at)}</span>`
+        : '';
+
+      return `
+        <article class="job-card">
+          <div class="job-card-head">
+            <div class="job-identity">
+              <div class="company-avatar ${escapeHtml(job.platform)}" aria-hidden="true">
+                ${escapeHtml(companyInitials(job.company))}
+              </div>
+              <div class="job-head-text">
+                <h3 class="job-title" title="${escapeHtml(job.title)}">${escapeHtml(job.title)}</h3>
+                <div class="job-company-line">
+                  <strong style="color: var(--text-primary); font-weight: 500;">${escapeHtml(job.company)}</strong>
+                  <span class="job-loc-pill">
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z" />
+                      <circle cx="12" cy="10" r="3" />
+                    </svg>
+                    ${escapeHtml(cleanLoc)}
+                  </span>
+                  ${appliedStamp}
+                </div>
+              </div>
+            </div>
+            ${renderScoreRing(score)}
+          </div>
+
+          <div class="job-badges">
+            <span class="pill-badge">
+              <span class="platform-dot ${escapeHtml(job.platform)}"></span>
+              ${escapeHtml(PLATFORM_LABELS[job.platform] || job.platform)}
+            </span>
+            <span class="pill-badge ${statusClass}">${escapeHtml(job.status.replace(/_/g, ' ').toUpperCase())}</span>
+            ${job.role_detected ? `<span class="pill-badge indigo">${escapeHtml(job.role_detected)}</span>` : ''}
+            ${salaryMatch ? `<span class="pill-badge warn">${escapeHtml(salaryMatch[1])}</span>` : ''}
+            ${noDescBadge ? '<span class="pill-badge info">Sin descripción</span>' : ''}
+          </div>
+
+          ${
+            cleanReason
+              ? `<p class="job-insight" title="${escapeHtml(cleanReason)}">${escapeHtml(cleanReason)}</p>`
+              : ''
+          }
+
+          ${
+            job.notes && !isExpanded
+              ? `<div class="note-preview-pill">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 20h9" />
+                    <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
+                  </svg>
+                  <span>${escapeHtml(job.notes)}</span>
+                </div>`
+              : ''
+          }
+
+          ${
+            isExpanded
+              ? `<div class="job-details-drawer">
+                  ${cleanReason ? `<div style="font-size: 0.81rem; color: var(--text-secondary);"><strong style="color: var(--text-primary);">Evaluación completa:</strong> ${escapeHtml(cleanReason)}</div>` : ''}
+                  ${job.description_snippet ? `<div class="job-snippet">${escapeHtml(job.description_snippet)}...</div>` : '<div class="job-snippet">Sin extracto de descripción guardado.</div>'}
+                  <div class="notes-row">
+                    <input
+                      id="noteInput-${job.id}"
+                      class="input"
+                      type="text"
+                      value="${escapeHtml(job.notes || '')}"
+                      placeholder="Nota personal (entrevista, contacto RH, sueldo)..."
+                    />
+                    <button class="btn btn-secondary btn-sm" type="button" onclick="saveJobNotes(${job.id})">Guardar nota</button>
+                  </div>
+                </div>`
+              : ''
+          }
+
+          <div class="job-actions">
+            <button class="btn btn-primary btn-sm" type="button" ${isRunning ? 'disabled' : ''} onclick="applySingleJob(${job.id})">
+              Postular
+            </button>
+            <button class="btn btn-success btn-sm" type="button" onclick="updateJobStatus(${job.id}, 'enviada')">
+              Enviada
+            </button>
+            <button class="btn btn-danger btn-sm" type="button" onclick="updateJobStatus(${job.id}, 'descartada')">
+              Descartar
+            </button>
+            <button class="btn btn-ghost btn-sm" type="button" onclick="toggleJobDetails(${job.id})">
+              ${isExpanded ? 'Ocultar' : 'Detalles / Nota'}
+            </button>
+            <a class="job-link" href="${escapeHtml(job.url)}" target="_blank" rel="noopener noreferrer">
+              Oferta
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                <polyline points="15 3 21 3 21 9" />
+                <line x1="10" y1="14" x2="21" y2="3" />
+              </svg>
+            </a>
+          </div>
+        </article>
+      `;
+    })
+    .join('');
+}
+
+function renderJobsTable(filtered, isRunning) {
+  const jobsList = document.getElementById('jobsList');
+  jobsList.className = '';
+
+  jobsList.innerHTML = `
+    <div class="jobs-table-wrap">
+      <table class="jobs-table">
+        <thead>
+          <tr>
+            <th>Puesto y Empresa</th>
+            <th>Plataforma</th>
+            <th>Ubicación</th>
+            <th>Ajuste</th>
+            <th>Estado / Fecha</th>
+            <th>Nota</th>
+            <th>Acciones</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${filtered
+            .map((job) => {
+              const statusClass =
+                job.status === 'enviada'
+                  ? 'ok'
+                  : job.status === 'planeada'
+                    ? 'info'
+                    : job.status === 'lista_para_validar'
+                      ? 'warn'
+                      : 'err';
+              const cleanLoc = cleanLocationLabel(job.location);
+              return `
+                <tr>
+                  <td>
+                    <div style="font-weight: 600; color: var(--text-primary);">${escapeHtml(job.title)}</div>
+                    <div style="font-size: 0.76rem; color: var(--text-tertiary);">${escapeHtml(job.company)}</div>
+                  </td>
+                  <td>
+                    <span class="pill-badge">
+                      <span class="platform-dot ${escapeHtml(job.platform)}"></span>
+                      ${escapeHtml(PLATFORM_LABELS[job.platform] || job.platform)}
+                    </span>
+                  </td>
+                  <td>${escapeHtml(cleanLoc)}</td>
+                  <td class="tabular" style="font-weight: 600; color: var(--text-primary);">${Number(job.score || 0)}/100</td>
+                  <td>
+                    <span class="pill-badge ${statusClass}">${escapeHtml(job.status.replace(/_/g, ' ').toUpperCase())}</span>
+                    ${job.applied_at ? `<div class="tabular" style="font-size: 0.72rem; color: #6ee7b7; margin-top: 3px;">${escapeHtml(job.applied_at)}</div>` : ''}
+                  </td>
+                  <td style="max-width: 220px;">
+                    <div style="display: flex; gap: 4px; align-items: center;">
+                      <input
+                        id="noteInput-${job.id}"
+                        class="input"
+                        style="height: 28px; font-size: 0.76rem; min-width: 120px;"
+                        type="text"
+                        value="${escapeHtml(job.notes || '')}"
+                        placeholder="Agregar nota..."
+                      />
+                      <button class="btn btn-secondary btn-sm" style="height: 28px; padding: 0 8px;" type="button" onclick="saveJobNotes(${job.id})">OK</button>
+                    </div>
+                  </td>
+                  <td>
+                    <div style="display: flex; gap: 6px; align-items: center; white-space: nowrap;">
+                      <button class="btn btn-primary btn-sm" type="button" ${isRunning ? 'disabled' : ''} onclick="applySingleJob(${job.id})">Postular</button>
+                      <button class="btn btn-success btn-sm" type="button" onclick="updateJobStatus(${job.id}, 'enviada')">Enviada</button>
+                      <a class="job-link" style="margin-left: 0;" href="${escapeHtml(job.url)}" target="_blank" rel="noopener noreferrer">↗</a>
+                    </div>
+                  </td>
+                </tr>
+              `;
+            })
+            .join('')}
+        </tbody>
+      </table>
+    </div>
+  `;
 }
 
 function render() {
@@ -74,9 +366,14 @@ function render() {
 
   const salaryExpected = Number(config.expectedSalary || 18000).toLocaleString('es-MX');
   const salaryMin = Number(config.minVisibleSalary || 15000).toLocaleString('es-MX');
+  const yearsExp = config.yearsOfExperience ?? 2;
   const locationsText = (config.searchLocations || []).join(' · ');
   document.getElementById('candidateSummary').textContent =
-    `${config.candidateName} · Esperado $${salaryExpected} MXN (desde $${salaryMin}) · ${locationsText}`;
+    `${config.candidateName} · Exp: ${yearsExp} año(s) · Esperado $${salaryExpected} MXN (desde $${salaryMin}) · ${locationsText}`;
+
+  renderPreviewLocations(config.searchLocations);
+  document.getElementById('previewRolesSummary').textContent =
+    `Puestos activos (${(config.searchQueries || []).length}): ${(config.searchQueries || []).join(', ')}${config.allowRemote ? ' · + Remoto' : ''}`;
 
   const gemBadge = document.getElementById('geminiBadge');
   gemBadge.textContent = config.geminiConfigured
@@ -92,16 +389,21 @@ function render() {
   } else if (activeTask.status === 'running') {
     taskBadge.className = 'pill-badge warn';
     taskBadge.innerHTML = `<span class="pulse-dot running"></span><span>${escapeHtml(activeTask.label)}</span>`;
+  } else if (activeTask.status === 'cancelled') {
+    taskBadge.className = 'pill-badge warn';
+    taskBadge.innerHTML = '<span class="pulse-dot"></span><span>Detenida</span>';
   } else if (activeTask.status === 'error') {
     taskBadge.className = 'pill-badge err';
-    taskBadge.innerHTML = `<span class="pulse-dot"></span><span>Error en tarea</span>`;
+    taskBadge.innerHTML = '<span class="pulse-dot"></span><span>Error en tarea</span>';
   } else {
     taskBadge.className = 'pill-badge ok';
-    taskBadge.innerHTML = `<span class="pulse-dot"></span><span>Completada</span>`;
+    taskBadge.innerHTML = '<span class="pulse-dot"></span><span>Completada</span>';
   }
 
   document.getElementById('btnPreview').disabled = isRunning;
   document.getElementById('btnApplyPlanned').disabled = isRunning;
+  document.getElementById('btnStopTaskTop').style.display = isRunning ? 'inline-flex' : 'none';
+  document.getElementById('btnStopTaskCmd').style.display = isRunning ? 'inline-flex' : 'none';
 
   // KPI Strip & Tab counts
   document.getElementById('kpiPlanned').textContent = String(totals.planeadas ?? 0);
@@ -124,7 +426,7 @@ function render() {
     errorBanner.classList.remove('visible');
   }
 
-  // Prompt Banner (solo reconstruye botones cuando cambia pendingPrompt.id para no perder foco)
+  // Prompt Banner
   const promptBanner = document.getElementById('promptBanner');
   const pending = activeTask && activeTask.pendingPrompt ? activeTask.pendingPrompt : null;
   if (pending) {
@@ -221,25 +523,32 @@ function render() {
     })
     .join('');
 
-  // Resumen & Lista de Vacantes
+  // Resumen
   document.getElementById('totalsSummary').textContent =
-    `${totals.total} vacantes registradas en total · ${totals.planeadas} planeadas · ${totals.enviadas} enviadas`;
+    `${totals.total} vacantes registradas · ${totals.planeadas} planeadas · ${totals.enviadas} enviadas`;
+
+  // No re-renderizar tarjetas/tabla mientras el usuario escribe en notas
+  const jobsList = document.getElementById('jobsList');
+  if (jobsList && document.activeElement && jobsList.contains(document.activeElement)) {
+    updateLiveLogsOnly(activeTask);
+    return;
+  }
 
   const q = searchQuery.trim().toLowerCase();
   const filtered = applications.filter((a) => {
     if (platformFilter !== 'all' && a.platform !== platformFilter) return false;
     if (statusFilter !== 'all' && a.status !== statusFilter) return false;
     if (q) {
-      const hay = `${a.title} ${a.company} ${a.location || ''} ${a.role_detected || ''} ${a.reason || ''}`.toLowerCase();
+      const hay = `${a.title} ${a.company} ${a.location || ''} ${a.role_detected || ''} ${a.reason || ''} ${a.notes || ''}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
   });
 
-  const jobsList = document.getElementById('jobsList');
   if (filtered.length === 0) {
+    jobsList.className = 'jobs-grid';
     jobsList.innerHTML = `
-      <div class="empty-state">
+      <div class="empty-state" style="grid-column: 1 / -1;">
         <div class="empty-icon" aria-hidden="true">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
             <rect x="2" y="7" width="20" height="14" rx="2" ry="2" />
@@ -248,86 +557,20 @@ function render() {
         </div>
         <h3 class="empty-title">No hay vacantes en esta vista</h3>
         <p class="empty-desc">
-          ${q ? 'No hubo coincidencias con tu búsqueda. Prueba otro término o limpia el filtro.' : 'Ejecuta "Buscar y Previsualizar con Gemini" arriba para analizar ofertas reales en Celaya, León y Querétaro.'}
+          ${q ? 'No hubo coincidencias con tu búsqueda. Prueba otro término o limpia el filtro.' : 'Ejecuta "Buscar y Previsualizar con Gemini" arriba para analizar ofertas con tus puestos y ciudades configuradas.'}
         </p>
       </div>
     `;
+  } else if (viewMode === 'table') {
+    renderJobsTable(filtered, isRunning);
   } else {
-    jobsList.innerHTML = filtered
-      .map((job) => {
-        const statusClass =
-          job.status === 'enviada'
-            ? 'ok'
-            : job.status === 'planeada'
-              ? 'info'
-              : job.status === 'lista_para_validar'
-                ? 'warn'
-                : 'err';
-        const score = Math.max(0, Math.min(100, Number(job.score || 0)));
-        const isMidSalaryRange = (job.reason || '').includes('[Sueldo $15k-$18k]');
-        const cleanReason = (job.reason || '').replace('[Sueldo $15k-$18k] ', '');
-
-        return `
-          <article class="job-card">
-            <div class="job-top">
-              <div>
-                <h3 class="job-title">${escapeHtml(job.title)}</h3>
-                <div class="job-sub">
-                  <span>${escapeHtml(job.company)}</span>
-                  <span>·</span>
-                  <span>${escapeHtml(job.location || 'Sin ubicación')}</span>
-                </div>
-              </div>
-              <div class="job-badges">
-                <span class="pill-badge">
-                  <span class="platform-dot ${escapeHtml(job.platform)}"></span>
-                  ${escapeHtml(PLATFORM_LABELS[job.platform] || job.platform)}
-                </span>
-                ${isMidSalaryRange ? '<span class="pill-badge warn">Rango $15k–$18k</span>' : ''}
-                <span class="score-meter tabular" title="Compatibilidad evaluada por Gemini">
-                  <span class="score-bar"><span class="score-fill" style="width: ${score}%;"></span></span>
-                  <span>${score}/100</span>
-                </span>
-                <span class="pill-badge ${statusClass}">${escapeHtml(job.status.replace(/_/g, ' ').toUpperCase())}</span>
-              </div>
-            </div>
-
-            ${
-              job.role_detected || cleanReason || job.description_snippet
-                ? `<div class="job-analysis">
-                    ${job.role_detected ? `<div><strong>Rol detectado:</strong> ${escapeHtml(job.role_detected)}</div>` : ''}
-                    ${cleanReason ? `<div><strong>Análisis Gemini:</strong> ${escapeHtml(cleanReason)}</div>` : ''}
-                    ${job.description_snippet ? `<div class="job-snippet">${escapeHtml(job.description_snippet)}...</div>` : ''}
-                  </div>`
-                : ''
-            }
-
-            <div class="job-actions">
-              <button class="btn btn-primary btn-sm" type="button" ${isRunning ? 'disabled' : ''} onclick="applySingleJob(${job.id})">
-                Abrir y llenar (Human-in-the-loop)
-              </button>
-              <button class="btn btn-success btn-sm" type="button" onclick="updateJobStatus(${job.id}, 'enviada')">
-                Marcar Enviada
-              </button>
-              <button class="btn btn-danger btn-sm" type="button" onclick="updateJobStatus(${job.id}, 'descartada')">
-                Descartar
-              </button>
-              <a class="job-link" href="${escapeHtml(job.url)}" target="_blank" rel="noopener noreferrer">
-                Abrir oferta
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
-                  <polyline points="15 3 21 3 21 9" />
-                  <line x1="10" y1="14" x2="21" y2="3" />
-                </svg>
-              </a>
-            </div>
-          </article>
-        `;
-      })
-      .join('');
+    renderJobsCards(filtered, isRunning);
   }
 
-  // Logs en vivo
+  updateLiveLogsOnly(activeTask);
+}
+
+function updateLiveLogsOnly(activeTask) {
   const logsEl = document.getElementById('liveLogs');
   if (activeTask && activeTask.logs.length > 0) {
     const shouldScroll = logsEl.scrollTop + logsEl.clientHeight >= logsEl.scrollHeight - 30;
@@ -349,6 +592,22 @@ function setStatusFilter(val, btn) {
   statusFilter = val;
   document.querySelectorAll('#statusTabs .seg-btn').forEach((b) => b.classList.remove('active'));
   btn.classList.add('active');
+  render();
+}
+
+function setViewMode(mode, btn) {
+  viewMode = mode;
+  document.querySelectorAll('#viewModeToggle .seg-btn').forEach((b) => b.classList.remove('active'));
+  btn.classList.add('active');
+  render();
+}
+
+function toggleJobDetails(id) {
+  if (expandedJobIds.has(id)) {
+    expandedJobIds.delete(id);
+  } else {
+    expandedJobIds.add(id);
+  }
   render();
 }
 
@@ -429,6 +688,17 @@ async function startPreview() {
   await fetchState();
 }
 
+async function stopActiveTask() {
+  const res = await fetch('/api/task/stop', { method: 'POST' });
+  const data = await res.json();
+  if (!res.ok) {
+    showToast(data.error || 'No hay una tarea activa para detener', 'err');
+    return;
+  }
+  showToast('Búsqueda detenida inmediatamente.', 'ok');
+  await fetchState();
+}
+
 async function applySingleJob(id) {
   const res = await fetch(`/api/apply/${id}`, { method: 'POST' });
   const data = await res.json();
@@ -467,6 +737,29 @@ async function updateJobStatus(id, status) {
   }
 }
 
+async function saveJobNotes(id) {
+  const input = document.getElementById(`noteInput-${id}`);
+  if (!input) return;
+  const notes = input.value.trim();
+  const res = await fetch(`/api/applications/${id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ notes }),
+  });
+  if (res.ok) {
+    input.blur();
+    showToast('Nota guardada en SQLite.', 'ok');
+    await fetchState();
+  } else {
+    showToast('No se pudo guardar la nota.', 'err');
+  }
+}
+
+function exportCsv(status) {
+  const query = status ? `?status=${encodeURIComponent(status)}` : '';
+  window.location.href = `/api/applications/export.csv${query}`;
+}
+
 async function sendPromptResponse(value) {
   const res = await fetch('/api/prompt/respond', {
     method: 'POST',
@@ -480,6 +773,130 @@ async function sendPromptResponse(value) {
   }
   const input = document.getElementById('promptCustomInput');
   if (input) input.value = '';
+  await fetchState();
+}
+
+/* ==========================================================================
+   Modal de Configuración Dinámica (Puestos, Ciudades/Estados, Exclusiones)
+   ========================================================================== */
+function openSettingsModal() {
+  if (!currentState) return;
+  const cfg = currentState.config;
+  draftSettings = {
+    queries: [...(cfg.searchQueries || [])],
+    locations: [...(cfg.searchLocations || [])],
+    excluded: [...(cfg.excludedRoles || [])],
+  };
+
+  document.getElementById('cfgCandidateName').value = cfg.candidateName || '';
+  document.getElementById('cfgYearsOfExperience').value =
+    cfg.yearsOfExperience !== undefined ? cfg.yearsOfExperience : 2;
+  document.getElementById('cfgExpectedSalary').value = cfg.expectedSalary || 18000;
+  document.getElementById('cfgMinSalary').value = cfg.minVisibleSalary || 15000;
+  document.getElementById('cfgAllowRemote').checked = cfg.allowRemote !== false;
+  document.getElementById('cfgCustomNotes').value = cfg.customProfileNotes || '';
+
+  renderChipLists();
+  document.getElementById('settingsModalBackdrop').classList.add('open');
+}
+
+function closeSettingsModal() {
+  document.getElementById('settingsModalBackdrop').classList.remove('open');
+}
+
+function renderChipLists() {
+  const map = [
+    { key: 'queries', id: 'chipsQueries' },
+    { key: 'locations', id: 'chipsLocations' },
+    { key: 'excluded', id: 'chipsExcluded' },
+  ];
+
+  for (const item of map) {
+    const el = document.getElementById(item.id);
+    if (!el) continue;
+    const arr = draftSettings[item.key];
+    if (arr.length === 0) {
+      el.innerHTML = '<span class="field-hint">Sin elementos agregados.</span>';
+      continue;
+    }
+    el.innerHTML = arr
+      .map(
+        (val, idx) => `
+          <span class="chip-item">
+            <span>${escapeHtml(val)}</span>
+            <button class="chip-remove" type="button" aria-label="Eliminar" onclick="removeChip('${item.key}', ${idx})">&times;</button>
+          </span>
+        `,
+      )
+      .join('');
+  }
+}
+
+function addChip(key) {
+  const inputId =
+    key === 'queries'
+      ? 'inputNewQuery'
+      : key === 'locations'
+        ? 'inputNewLocation'
+        : 'inputNewExcluded';
+  const input = document.getElementById(inputId);
+  if (!input) return;
+  const val = input.value.trim();
+  if (!val) return;
+
+  if (!draftSettings[key].includes(val)) {
+    draftSettings[key].push(val);
+  }
+  input.value = '';
+  renderChipLists();
+}
+
+function removeChip(key, index) {
+  draftSettings[key].splice(index, 1);
+  renderChipLists();
+}
+
+async function saveSettings() {
+  const rawYears = Number(document.getElementById('cfgYearsOfExperience').value);
+  const yearsOfExperience =
+    Number.isFinite(rawYears) && rawYears >= 0 ? Math.min(40, Math.round(rawYears)) : 2;
+
+  const payload = {
+    candidateName: document.getElementById('cfgCandidateName').value.trim(),
+    yearsOfExperience,
+    expectedSalary: Number(document.getElementById('cfgExpectedSalary').value) || 18000,
+    minVisibleSalary: Number(document.getElementById('cfgMinSalary').value) || 15000,
+    allowRemote: document.getElementById('cfgAllowRemote').checked,
+    searchQueries: draftSettings.queries,
+    searchLocations: draftSettings.locations,
+    excludedRoles: draftSettings.excluded,
+    customProfileNotes: document.getElementById('cfgCustomNotes').value.trim(),
+  };
+
+  const res = await fetch('/api/settings', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    showToast(data.error || 'Error guardando configuración', 'err');
+    return;
+  }
+
+  closeSettingsModal();
+  showToast('Configuración guardada. Las nuevas búsquedas usarán estos puestos y lugares.', 'ok');
+  await fetchState();
+}
+
+async function resetSettings() {
+  const res = await fetch('/api/settings', { method: 'DELETE' });
+  if (!res.ok) {
+    showToast('No se pudo restablecer la configuración.', 'err');
+    return;
+  }
+  closeSettingsModal();
+  showToast('Configuración restablecida a valores base (.env).', 'ok');
   await fetchState();
 }
 
@@ -519,6 +936,7 @@ async function copyConsoleLogs() {
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     closeCvModal();
+    closeSettingsModal();
   }
 });
 

@@ -20,6 +20,9 @@ import {
 interface ListedJobCard {
   jobId: string;
   url: string;
+  fallbackTitle?: string;
+  fallbackCompany?: string;
+  fallbackLocation?: string;
 }
 
 const MODAL_SELECTORS = [
@@ -65,7 +68,7 @@ export class LinkedInScraper extends BaseJobScraper {
         `[LinkedIn] Sesión persistida correctamente en: ${this.getPlatformUserDataDir()}`,
       );
     } finally {
-      await context.close();
+      await this.closeBrowserSafely(context);
     }
   }
 
@@ -99,12 +102,12 @@ export class LinkedInScraper extends BaseJobScraper {
       }
 
       for (const searchLocation of locations) {
-        if (stats.planned >= maxJobsToEvaluate) {
+        if (stats.planned >= maxJobsToEvaluate || this.interaction.isCancelled()) {
           break;
         }
 
         for (const keyword of this.config.searchQueries) {
-          if (stats.planned >= maxJobsToEvaluate) {
+          if (stats.planned >= maxJobsToEvaluate || this.interaction.isCancelled()) {
             break;
           }
 
@@ -113,7 +116,7 @@ export class LinkedInScraper extends BaseJobScraper {
           );
 
           for (let pageIndex = 0; pageIndex < 4; pageIndex++) {
-            if (stats.planned >= maxJobsToEvaluate) {
+            if (stats.planned >= maxJobsToEvaluate || this.interaction.isCancelled()) {
               break;
             }
 
@@ -134,7 +137,7 @@ export class LinkedInScraper extends BaseJobScraper {
             }
 
             for (const card of cards) {
-              if (stats.planned >= maxJobsToEvaluate) {
+              if (stats.planned >= maxJobsToEvaluate || this.interaction.isCancelled()) {
                 break;
               }
               if (this.db.hasBeenProcessed(card.url, this.platform, card.jobId)) {
@@ -194,6 +197,9 @@ export class LinkedInScraper extends BaseJobScraper {
                   this.interaction.log(`  -> [DESCARTADA] ${evaluation.razon}`);
                 }
               } catch (error) {
+                if (this.interaction.isCancelled()) {
+                  break;
+                }
                 stats.errors += 1;
                 const msg = error instanceof Error ? error.message : String(error);
                 this.interaction.warn(`[LinkedIn Preview] Error en vacante ${card.jobId}: ${msg}`);
@@ -207,7 +213,7 @@ export class LinkedInScraper extends BaseJobScraper {
 
       return stats;
     } finally {
-      await context.close();
+      await this.closeBrowserSafely(context);
     }
   }
 
@@ -290,7 +296,7 @@ export class LinkedInScraper extends BaseJobScraper {
       this.interaction.error(`[LinkedIn] Error al postular en ${jobUrl}: ${msg}`);
       return 'error';
     } finally {
-      await context.close();
+      await this.closeBrowserSafely(context);
     }
   }
 
@@ -319,12 +325,12 @@ export class LinkedInScraper extends BaseJobScraper {
       let processedApplications = 0;
 
       for (const searchLocation of this.config.searchLocations) {
-        if (processedApplications >= this.config.maxApplicationsPerRun) {
+        if (processedApplications >= this.config.maxApplicationsPerRun || this.interaction.isCancelled()) {
           break;
         }
 
         for (const keyword of this.config.searchQueries) {
-          if (processedApplications >= this.config.maxApplicationsPerRun) {
+          if (processedApplications >= this.config.maxApplicationsPerRun || this.interaction.isCancelled()) {
             break;
           }
 
@@ -333,7 +339,7 @@ export class LinkedInScraper extends BaseJobScraper {
           );
 
           for (let pageIndex = 0; pageIndex < 5; pageIndex++) {
-            if (processedApplications >= this.config.maxApplicationsPerRun) {
+            if (processedApplications >= this.config.maxApplicationsPerRun || this.interaction.isCancelled()) {
               break;
             }
 
@@ -364,6 +370,9 @@ export class LinkedInScraper extends BaseJobScraper {
             );
 
             for (const card of cards) {
+              if (this.interaction.isCancelled()) {
+                break;
+              }
               if (processedApplications >= this.config.maxApplicationsPerRun) {
                 this.interaction.log(
                   `\n[Límite] Se alcanzó MAX_APPLICATIONS_PER_RUN=${this.config.maxApplicationsPerRun}. Deteniendo ejecución.`,
@@ -398,7 +407,7 @@ export class LinkedInScraper extends BaseJobScraper {
 
       return stats;
     } finally {
-      await context.close();
+      await this.closeBrowserSafely(context);
     }
   }
 
@@ -471,33 +480,66 @@ export class LinkedInScraper extends BaseJobScraper {
     await humanScroll(page, activeContainer, 750);
     await shortHumanDelay(600, 1100);
 
-    const rawIds = await page.evaluate(() => {
-      const ids = new Set<string>();
+    const rawCards = await page.evaluate(() => {
+      const byId = new Map<
+        string,
+        { jobId: string; fallbackTitle?: string; fallbackCompany?: string; fallbackLocation?: string }
+      >();
+
       const nodes = document.querySelectorAll(
         'li[data-occludable-job-id], div[data-job-id], a[href*="/jobs/view/"]',
       );
 
       for (const node of nodes) {
-        const attrId =
-          node.getAttribute('data-occludable-job-id') || node.getAttribute('data-job-id');
-        if (attrId && /^\d+$/.test(attrId.trim())) {
-          ids.add(attrId.trim());
+        let jobId =
+          node.getAttribute('data-occludable-job-id') || node.getAttribute('data-job-id') || '';
+        if (!/^\d+$/.test(jobId.trim())) {
+          const href = node.getAttribute('href') || '';
+          const match = href.match(/\/jobs\/view\/(\d+)/);
+          jobId = match && match[1] ? match[1] : '';
+        }
+        jobId = jobId.trim();
+        if (!jobId) {
           continue;
         }
 
-        const href = node.getAttribute('href') || '';
-        const match = href.match(/\/jobs\/view\/(\d+)/);
-        if (match && match[1]) {
-          ids.add(match[1]);
-        }
+        const container =
+          node.closest('li[data-occludable-job-id], div[data-job-id], .job-card-container') || node;
+
+        const titleEl = container.querySelector(
+          '.artdeco-entity-lockup__title a, .artdeco-entity-lockup__title, .job-card-list__title--link, a[href*="/jobs/view/"] strong, a[href*="/jobs/view/"]',
+        );
+        const companyEl = container.querySelector(
+          '.artdeco-entity-lockup__subtitle, .job-card-container__primary-description, [class*="company-name"]',
+        );
+        const locEl = container.querySelector(
+          '.artdeco-entity-lockup__caption, .job-card-container__metadata-wrapper li',
+        );
+
+        const existing = byId.get(jobId);
+        const title = (titleEl?.getAttribute('aria-label') || titleEl?.textContent || '')
+          .replace(/\s+/g, ' ')
+          .trim();
+        const company = (companyEl?.textContent || '').replace(/\s+/g, ' ').trim();
+        const loc = (locEl?.textContent || '').replace(/\s+/g, ' ').trim();
+
+        byId.set(jobId, {
+          jobId,
+          fallbackTitle: existing?.fallbackTitle || title || undefined,
+          fallbackCompany: existing?.fallbackCompany || company || undefined,
+          fallbackLocation: existing?.fallbackLocation || loc || undefined,
+        });
       }
 
-      return Array.from(ids);
+      return Array.from(byId.values());
     });
 
-    return rawIds.map((jobId) => ({
-      jobId,
-      url: `https://www.linkedin.com/jobs/view/${jobId}/`,
+    return rawCards.map((item) => ({
+      jobId: item.jobId,
+      url: `https://www.linkedin.com/jobs/view/${item.jobId}/`,
+      fallbackTitle: item.fallbackTitle,
+      fallbackCompany: item.fallbackCompany,
+      fallbackLocation: item.fallbackLocation,
     }));
   }
 
@@ -651,6 +693,13 @@ export class LinkedInScraper extends BaseJobScraper {
     card: ListedJobCard,
     fallbackLocation?: string,
   ): Promise<ScrapedJob> {
+    await page
+      .waitForSelector(
+        '#job-details, .jobs-description__content, [class*="job-details"]',
+        { timeout: 4500 },
+      )
+      .catch(() => {});
+
     const seeMoreBtn = page
       .locator(
         'button.jobs-description__footer-button, button[aria-label*="Ver más"], button[aria-label*="See more"]',
@@ -664,7 +713,10 @@ export class LinkedInScraper extends BaseJobScraper {
     const title = await this.firstText(page, [
       '.job-details-jobs-unified-top-card__job-title h1',
       '.job-details-jobs-unified-top-card__job-title',
+      '[class*="job-title"] h1',
+      '[class*="job-title"]',
       'h1.t-24',
+      'h2.t-24',
       'h1',
     ]);
 
@@ -673,12 +725,19 @@ export class LinkedInScraper extends BaseJobScraper {
       '.job-details-jobs-unified-top-card__company-name',
       '.jobs-unified-top-card__company-name a',
       '.jobs-unified-top-card__company-name',
+      '[class*="company-name"] a',
+      '[class*="company-name"]',
+      '.jobs-details__main-content a[href*="/company/"]',
+      'a[href*="/company/"]',
     ]);
 
     const location = await this.firstText(page, [
       '.job-details-jobs-unified-top-card__primary-description-container .tvm__text',
       '.job-details-jobs-unified-top-card__bullet',
       '.jobs-unified-top-card__bullet',
+      '[class*="primary-description"]',
+      '[class*="top-card__bullet"]',
+      '[class*="workplace-type"]',
     ]);
 
     const description = await this.firstText(page, [
@@ -686,16 +745,24 @@ export class LinkedInScraper extends BaseJobScraper {
       '.jobs-description__content',
       '.jobs-description-content__text',
       '.jobs-box__html-content',
+      '[class*="jobs-description__content"]',
+      '[class*="jobs-description-content"]',
+      '[class*="description__text"]',
+      'article',
     ]);
 
     return {
       platform: this.platform,
       jobId: card.jobId,
       url: card.url,
-      title: title || `Vacante ${card.jobId}`,
-      company: company || 'Empresa no especificada',
+      title: title || card.fallbackTitle || `Vacante ${card.jobId}`,
+      company: company || card.fallbackCompany || 'Empresa no especificada',
       location:
-        location || fallbackLocation || this.config.searchLocations[0] || 'Celaya, Guanajuato',
+        location ||
+        card.fallbackLocation ||
+        fallbackLocation ||
+        this.config.searchLocations[0] ||
+        'Celaya, Guanajuato',
       description: description || 'Sin descripción extraída.',
     };
   }
