@@ -1038,6 +1038,21 @@ export async function startWebServer(deps: {
         return;
       }
 
+      // 8c. Eliminar definitivamente una vacante por ID
+      if (method === 'DELETE' && patchMatch && patchMatch[1]) {
+        if (!ensureNoRunningTask(res)) {
+          return;
+        }
+        const appId = parsePositiveSafeId(patchMatch[1]);
+        const deleted = db.deleteApplicationById(appId);
+        if (!deleted) {
+          sendJson(res, 404, { error: 'Vacante no encontrada en SQLite.' });
+          return;
+        }
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
       // 9. Responder al prompt / Freno de Seguridad desde el navegador
       if (method === 'POST' && pathname === '/api/prompt/respond') {
         if (!activeTask) {

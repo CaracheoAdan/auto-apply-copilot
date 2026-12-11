@@ -393,9 +393,15 @@ function renderJobsCards(filtered, isRunning) {
             <button class="btn btn-success btn-sm" type="button" data-job-action="status" data-job-id="${Number(job.id)}" data-next-status="enviada">
               Enviada
             </button>
-            <button class="btn btn-danger btn-sm" type="button" data-job-action="status" data-job-id="${Number(job.id)}" data-next-status="descartada">
-              Descartar
-            </button>
+            ${
+              job.status === 'descartada'
+                ? `<button class="btn btn-danger btn-sm" type="button" data-job-action="delete" data-job-id="${Number(job.id)}" title="Eliminar definitivamente de la base de datos">
+                    Eliminar
+                  </button>`
+                : `<button class="btn btn-danger btn-sm" type="button" data-job-action="status" data-job-id="${Number(job.id)}" data-next-status="descartada">
+                    Descartar
+                  </button>`
+            }
             <button class="btn btn-ghost btn-sm" type="button" data-job-action="details" data-job-id="${Number(job.id)}">
               ${isExpanded ? 'Ocultar' : 'Detalles / Nota'}
             </button>
@@ -476,6 +482,11 @@ function renderJobsTable(filtered, isRunning) {
                     <div style="display: flex; gap: 6px; align-items: center; white-space: nowrap;">
                       <button class="btn btn-primary btn-sm" type="button" ${isRunning ? 'disabled' : ''} data-job-action="apply" data-job-id="${Number(job.id)}">Postular</button>
                       <button class="btn btn-success btn-sm" type="button" data-job-action="status" data-job-id="${Number(job.id)}" data-next-status="enviada">Enviada</button>
+                      ${
+                        job.status === 'descartada'
+                          ? `<button class="btn btn-danger btn-sm" type="button" data-job-action="delete" data-job-id="${Number(job.id)}">Eliminar</button>`
+                          : `<button class="btn btn-danger btn-sm" type="button" data-job-action="status" data-job-id="${Number(job.id)}" data-next-status="descartada">Descartar</button>`
+                      }
                       ${linkHtml}
                     </div>
                   </td>
@@ -489,7 +500,7 @@ function renderJobsTable(filtered, isRunning) {
   `;
 }
 
-function render() {
+function render(forceJobsRender = false) {
   if (!currentState) return;
   const { cv, sessions, config, statsByPlatform, totals, applications, activeTask } = currentState;
 
@@ -653,7 +664,15 @@ function render() {
     `${totals.total} vacantes registradas · ${totals.planeadas} planeadas · ${totals.enviadas} enviadas`;
 
   const jobsList = document.getElementById('jobsList');
-  if (jobsList && document.activeElement && jobsList.contains(document.activeElement)) {
+  const activeEl = document.activeElement;
+  const isEditingInputInsideJobs = Boolean(
+    !forceJobsRender &&
+      jobsList &&
+      activeEl &&
+      jobsList.contains(activeEl) &&
+      (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA'),
+  );
+  if (isEditingInputInsideJobs) {
     updateLiveLogsOnly(activeTask);
     return;
   }
@@ -661,7 +680,11 @@ function render() {
   const q = searchQuery.trim().toLowerCase();
   const filtered = applications.filter((a) => {
     if (platformFilter !== 'all' && a.platform !== platformFilter) return false;
-    if (statusFilter !== 'all' && a.status !== statusFilter) return false;
+    if (statusFilter === 'all') {
+      if (a.status === 'descartada') return false;
+    } else if (a.status !== statusFilter) {
+      return false;
+    }
     if (q) {
       const hay = `${a.title} ${a.company} ${a.location || ''} ${a.role_detected || ''} ${a.reason || ''} ${a.notes || ''}`.toLowerCase();
       if (!hay.includes(q)) return false;
@@ -709,21 +732,21 @@ function setPlatformFilter(val, btn) {
   platformFilter = val;
   document.querySelectorAll('#platformTabs .seg-btn').forEach((b) => b.classList.remove('active'));
   btn.classList.add('active');
-  render();
+  render(true);
 }
 
 function setStatusFilter(val, btn) {
   statusFilter = val;
   document.querySelectorAll('#statusTabs .seg-btn').forEach((b) => b.classList.remove('active'));
   btn.classList.add('active');
-  render();
+  render(true);
 }
 
 function setViewMode(mode, btn) {
   viewMode = mode;
   document.querySelectorAll('#viewModeToggle .seg-btn').forEach((b) => b.classList.remove('active'));
   btn.classList.add('active');
-  render();
+  render(true);
 }
 
 function toggleJobDetails(id) {
@@ -732,7 +755,7 @@ function toggleJobDetails(id) {
   } else {
     expandedJobIds.add(id);
   }
-  render();
+  render(true);
 }
 
 function onFilePicked(input) {
@@ -839,7 +862,45 @@ async function applyAllPlanned() {
   await fetchState(true);
 }
 
+function adjustTotalsForStatusChange(prevStatus, nextStatus) {
+  if (!currentState || !currentState.totals || prevStatus === nextStatus) return;
+  const keyMap = {
+    planeada: 'planeadas',
+    descartada: 'descartadas',
+    lista_para_validar: 'listasParaValidar',
+    enviada: 'enviadas',
+  };
+  const prevKey = keyMap[prevStatus];
+  const nextKey = keyMap[nextStatus];
+  if (prevKey && typeof currentState.totals[prevKey] === 'number') {
+    currentState.totals[prevKey] = Math.max(0, currentState.totals[prevKey] - 1);
+  }
+  if (nextKey && typeof currentState.totals[nextKey] === 'number') {
+    currentState.totals[nextKey] += 1;
+  } else if (!nextKey && typeof currentState.totals.total === 'number') {
+    currentState.totals.total = Math.max(0, currentState.totals.total - 1);
+  }
+}
+
 async function updateJobStatus(id, status) {
+  if (document.activeElement instanceof HTMLElement) {
+    const jobsList = document.getElementById('jobsList');
+    if (jobsList && jobsList.contains(document.activeElement)) {
+      document.activeElement.blur();
+    }
+  }
+
+  if (currentState && Array.isArray(currentState.applications)) {
+    const item = currentState.applications.find((a) => a.id === id);
+    if (item && item.status !== status) {
+      const prevStatus = item.status;
+      item.status = status;
+      adjustTotalsForStatusChange(prevStatus, status);
+      expandedJobIds.delete(id);
+      render(true);
+    }
+  }
+
   const { ok, data } = await apiFetch(`/api/applications/${id}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
@@ -847,9 +908,38 @@ async function updateJobStatus(id, status) {
   });
   if (!ok) {
     showToast(data?.error || 'No se pudo actualizar el estado.', 'err');
+    await fetchState(true);
     return;
   }
-  showToast(`Estado actualizado a ${status.replace(/_/g, ' ')}`, 'ok');
+  showToast(
+    status === 'descartada'
+      ? 'Vacante descartada y ocultada de tus activas.'
+      : `Estado actualizado a ${status.replace(/_/g, ' ')}`,
+    'ok',
+  );
+  await fetchState(true);
+}
+
+async function deleteSingleJob(id) {
+  if (currentState && Array.isArray(currentState.applications)) {
+    const idx = currentState.applications.findIndex((a) => a.id === id);
+    if (idx >= 0) {
+      const [removed] = currentState.applications.splice(idx, 1);
+      adjustTotalsForStatusChange(removed.status, null);
+      expandedJobIds.delete(id);
+      render(true);
+    }
+  }
+
+  const { ok, data } = await apiFetch(`/api/applications/${id}`, {
+    method: 'DELETE',
+  });
+  if (!ok) {
+    showToast(data?.error || 'No se pudo eliminar la vacante.', 'err');
+    await fetchState(true);
+    return;
+  }
+  showToast('Vacante eliminada de la lista.', 'ok');
   await fetchState(true);
 }
 
@@ -1281,6 +1371,8 @@ document.addEventListener('click', (event) => {
     } else if (jobAction === 'status') {
       const nextStatus = jobActionBtn.getAttribute('data-next-status');
       if (nextStatus) void updateJobStatus(jobId, nextStatus);
+    } else if (jobAction === 'delete') {
+      void deleteSingleJob(jobId);
     } else if (jobAction === 'details') {
       toggleJobDetails(jobId);
     } else if (jobAction === 'save-note') {
@@ -1295,7 +1387,7 @@ document.getElementById('cvFileInput')?.addEventListener('change', (e) => {
 
 document.getElementById('jobSearchInput')?.addEventListener('input', (e) => {
   searchQuery = e.target.value || '';
-  render();
+  render(true);
 });
 
 [

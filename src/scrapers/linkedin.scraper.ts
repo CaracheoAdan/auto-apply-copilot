@@ -102,26 +102,42 @@ export class LinkedInScraper extends BaseJobScraper {
         return stats;
       }
 
-      for (const searchLocation of locations) {
+      for (const onlyLast3Days of [true, false]) {
         if (stats.planned >= maxJobsToEvaluate || this.interaction.isCancelled()) {
           break;
         }
+        this.interaction.log(
+          onlyLast3Days
+            ? '\n[LinkedIn Preview] Pasada 1: Priorizando vacantes publicadas en los últimos 3 días...'
+            : '\n[LinkedIn Preview] Cupo pendiente; ampliando búsqueda a vacantes más recientes...',
+        );
 
-        for (const keyword of this.config.searchQueries) {
+        for (const searchLocation of locations) {
           if (stats.planned >= maxJobsToEvaluate || this.interaction.isCancelled()) {
             break;
           }
 
-          this.interaction.log(
-            `\n[LinkedIn Preview] Buscando "${keyword}" en "${searchLocation}" (Solicitud sencilla)...`,
-          );
-
-          for (let pageIndex = 0; pageIndex < 4; pageIndex++) {
+          for (const keyword of this.config.searchQueries) {
             if (stats.planned >= maxJobsToEvaluate || this.interaction.isCancelled()) {
               break;
             }
 
-            const searchUrl = this.buildSearchUrl(keyword, searchLocation, pageIndex * 25);
+            const tag = onlyLast3Days ? 'Últimos 3 días' : 'Más recientes';
+            this.interaction.log(
+              `\n[LinkedIn Preview | ${tag}] Buscando "${keyword}" en "${searchLocation}" (Solicitud sencilla)...`,
+            );
+
+            for (let pageIndex = 0; pageIndex < 4; pageIndex++) {
+              if (stats.planned >= maxJobsToEvaluate || this.interaction.isCancelled()) {
+                break;
+              }
+
+              const searchUrl = this.buildSearchUrl(
+                keyword,
+                searchLocation,
+                pageIndex * 25,
+                onlyLast3Days,
+              );
             let cards: ListedJobCard[] = [];
             try {
               await page.goto(searchUrl, { waitUntil: 'domcontentloaded' });
@@ -222,6 +238,7 @@ export class LinkedInScraper extends BaseJobScraper {
               await humanDelay(1500, 2800);
             }
           }
+        }
         }
       }
 
@@ -347,27 +364,55 @@ export class LinkedInScraper extends BaseJobScraper {
 
       let processedApplications = 0;
 
-      for (const searchLocation of this.config.searchLocations) {
-        if (processedApplications >= this.config.maxApplicationsPerRun || this.interaction.isCancelled()) {
+      for (const onlyLast3Days of [true, false]) {
+        if (
+          processedApplications >= this.config.maxApplicationsPerRun ||
+          this.interaction.isCancelled()
+        ) {
           break;
         }
+        this.interaction.log(
+          onlyLast3Days
+            ? '\n[LinkedIn] Pasada 1: Priorizando vacantes publicadas en los últimos 3 días...'
+            : '\n[LinkedIn] Cupo pendiente; ampliando búsqueda a vacantes más recientes...',
+        );
 
-        for (const keyword of this.config.searchQueries) {
-          if (processedApplications >= this.config.maxApplicationsPerRun || this.interaction.isCancelled()) {
+        for (const searchLocation of this.config.searchLocations) {
+          if (
+            processedApplications >= this.config.maxApplicationsPerRun ||
+            this.interaction.isCancelled()
+          ) {
             break;
           }
 
-          this.interaction.log(
-            `\n[LinkedIn] Buscando "${keyword}" en "${searchLocation}" (Filtro: Solicitud sencilla)...`,
-          );
-
-          for (let pageIndex = 0; pageIndex < 5; pageIndex++) {
-            if (processedApplications >= this.config.maxApplicationsPerRun || this.interaction.isCancelled()) {
+          for (const keyword of this.config.searchQueries) {
+            if (
+              processedApplications >= this.config.maxApplicationsPerRun ||
+              this.interaction.isCancelled()
+            ) {
               break;
             }
 
-            const startOffset = pageIndex * 25;
-            const searchUrl = this.buildSearchUrl(keyword, searchLocation, startOffset);
+            const tag = onlyLast3Days ? 'Últimos 3 días' : 'Más recientes';
+            this.interaction.log(
+              `\n[LinkedIn | ${tag}] Buscando "${keyword}" en "${searchLocation}" (Filtro: Solicitud sencilla)...`,
+            );
+
+            for (let pageIndex = 0; pageIndex < 5; pageIndex++) {
+              if (
+                processedApplications >= this.config.maxApplicationsPerRun ||
+                this.interaction.isCancelled()
+              ) {
+                break;
+              }
+
+              const startOffset = pageIndex * 25;
+              const searchUrl = this.buildSearchUrl(
+                keyword,
+                searchLocation,
+                startOffset,
+                onlyLast3Days,
+              );
 
             let cards: ListedJobCard[] = [];
             try {
@@ -439,6 +484,7 @@ export class LinkedInScraper extends BaseJobScraper {
             }
           }
         }
+        }
       }
 
       return stats;
@@ -485,13 +531,22 @@ export class LinkedInScraper extends BaseJobScraper {
     );
   }
 
-  private buildSearchUrl(keyword: string, location: string, start: number): string {
+  buildSearchUrl(
+    keyword: string,
+    location: string,
+    start: number,
+    onlyLast3Days = true,
+  ): string {
     const params = new URLSearchParams({
       keywords: keyword,
       location,
       f_AL: 'true',
+      sortBy: 'DD',
       start: String(start),
     });
+    if (onlyLast3Days) {
+      params.set('f_TPR', 'r259200');
+    }
     return `https://www.linkedin.com/jobs/search/?${params.toString()}`;
   }
 

@@ -79,40 +79,63 @@ export class ComputrabajoScraper extends BaseJobScraper {
     const { context, page } = await this.launchPersistentBrowser(this.config.headless);
 
     try {
-      for (const searchLocation of locations) {
+      for (const onlyLast3Days of [true, false]) {
         if (stats.planned >= maxJobsToEvaluate || this.interaction.isCancelled()) {
           break;
         }
+        this.interaction.log(
+          onlyLast3Days
+            ? '\n[Computrabajo Preview] Pasada 1: Priorizando vacantes de los últimos 3 días...'
+            : '\n[Computrabajo Preview] Cupo pendiente; ampliando búsqueda a vacantes más recientes...',
+        );
 
-        for (const query of this.config.searchQueries) {
+        for (const searchLocation of locations) {
           if (stats.planned >= maxJobsToEvaluate || this.interaction.isCancelled()) {
             break;
           }
 
-          this.interaction.log(
-            `\n[Computrabajo Preview] Buscando "${query}" en "${searchLocation}"...`,
-          );
-
-          for (let pageNumber = 1; pageNumber <= 3; pageNumber++) {
+          for (const query of this.config.searchQueries) {
             if (stats.planned >= maxJobsToEvaluate || this.interaction.isCancelled()) {
               break;
             }
 
-            const searchUrl = this.buildSearchUrl(query, searchLocation, pageNumber);
-            let cards: ComputrabajoCard[] = [];
-            try {
-              await page.goto(searchUrl, { waitUntil: 'domcontentloaded' });
-              await humanDelay(1800, 3000);
-              await humanScroll(page, undefined, 750);
+            const tag = onlyLast3Days ? 'Últimos 3 días' : 'Más recientes';
+            this.interaction.log(
+              `\n[Computrabajo Preview | ${tag}] Buscando "${query}" en "${searchLocation}"...`,
+            );
 
-              cards = await this.collectCards(page);
-              if (cards.length === 0 && pageNumber === 1) {
-                // Fallback por query parameter genérico
-                const fallbackUrl = `https://mx.computrabajo.com/empleos?q=${encodeURIComponent(query)}`;
-                await page.goto(fallbackUrl, { waitUntil: 'domcontentloaded' });
-                await humanDelay(1600, 2800);
-                cards = await this.collectCards(page);
+            for (let pageNumber = 1; pageNumber <= 3; pageNumber++) {
+              if (stats.planned >= maxJobsToEvaluate || this.interaction.isCancelled()) {
+                break;
               }
+
+              const searchUrl = this.buildSearchUrl(
+                query,
+                searchLocation,
+                pageNumber,
+                onlyLast3Days,
+              );
+              let cards: ComputrabajoCard[] = [];
+              try {
+                await page.goto(searchUrl, { waitUntil: 'domcontentloaded' });
+                await humanDelay(1800, 3000);
+                await humanScroll(page, undefined, 750);
+
+                cards = await this.collectCards(page);
+                if (cards.length === 0 && pageNumber === 1) {
+                  // Fallback por query parameter genérico manteniendo orden por fecha y filtro de 3 días
+                  const fallbackParams = new URLSearchParams({
+                    q: query,
+                    by: 'publicationtime',
+                  });
+                  if (onlyLast3Days) {
+                    fallbackParams.set('pubdate', '3');
+                  }
+                  const fallbackUrl = `https://mx.computrabajo.com/empleos?${fallbackParams.toString()}`;
+                  await page.goto(fallbackUrl, { waitUntil: 'domcontentloaded' });
+                  await humanDelay(1600, 2800);
+                  cards = await this.collectCards(page);
+                }
             } catch (navError) {
               if (this.interaction.isCancelled()) {
                 break;
@@ -183,6 +206,7 @@ export class ComputrabajoScraper extends BaseJobScraper {
               await humanDelay(1500, 2800);
             }
           }
+        }
         }
       }
 
@@ -272,26 +296,54 @@ export class ComputrabajoScraper extends BaseJobScraper {
     try {
       let processedApplications = 0;
 
-      for (const searchLocation of this.config.searchLocations) {
-        if (processedApplications >= this.config.maxApplicationsPerRun || this.interaction.isCancelled()) {
+      for (const onlyLast3Days of [true, false]) {
+        if (
+          processedApplications >= this.config.maxApplicationsPerRun ||
+          this.interaction.isCancelled()
+        ) {
           break;
         }
+        this.interaction.log(
+          onlyLast3Days
+            ? '\n[Computrabajo] Pasada 1: Priorizando vacantes de los últimos 3 días...'
+            : '\n[Computrabajo] Cupo pendiente; ampliando búsqueda a vacantes más recientes...',
+        );
 
-        for (const query of this.config.searchQueries) {
-          if (processedApplications >= this.config.maxApplicationsPerRun || this.interaction.isCancelled()) {
+        for (const searchLocation of this.config.searchLocations) {
+          if (
+            processedApplications >= this.config.maxApplicationsPerRun ||
+            this.interaction.isCancelled()
+          ) {
             break;
           }
 
-          this.interaction.log(
-            `\n[Computrabajo] Buscando "${query}" en "${searchLocation}"...`,
-          );
-
-          for (let pageNumber = 1; pageNumber <= 3; pageNumber++) {
-            if (processedApplications >= this.config.maxApplicationsPerRun || this.interaction.isCancelled()) {
+          for (const query of this.config.searchQueries) {
+            if (
+              processedApplications >= this.config.maxApplicationsPerRun ||
+              this.interaction.isCancelled()
+            ) {
               break;
             }
 
-            const searchUrl = this.buildSearchUrl(query, searchLocation, pageNumber);
+            const tag = onlyLast3Days ? 'Últimos 3 días' : 'Más recientes';
+            this.interaction.log(
+              `\n[Computrabajo | ${tag}] Buscando "${query}" en "${searchLocation}"...`,
+            );
+
+            for (let pageNumber = 1; pageNumber <= 3; pageNumber++) {
+              if (
+                processedApplications >= this.config.maxApplicationsPerRun ||
+                this.interaction.isCancelled()
+              ) {
+                break;
+              }
+
+              const searchUrl = this.buildSearchUrl(
+                query,
+                searchLocation,
+                pageNumber,
+                onlyLast3Days,
+              );
             let cards: ComputrabajoCard[] = [];
             try {
               await page.goto(searchUrl, { waitUntil: 'domcontentloaded' });
@@ -378,6 +430,7 @@ export class ComputrabajoScraper extends BaseJobScraper {
             }
           }
         }
+        }
       }
 
       return stats;
@@ -386,7 +439,12 @@ export class ComputrabajoScraper extends BaseJobScraper {
     }
   }
 
-  private buildSearchUrl(query: string, location: string, pageNumber: number): string {
+  buildSearchUrl(
+    query: string,
+    location: string,
+    pageNumber: number,
+    onlyLast3Days = true,
+  ): string {
     const slugify = (val: string): string =>
       val
         .toLowerCase()
@@ -398,7 +456,14 @@ export class ComputrabajoScraper extends BaseJobScraper {
     const querySlug = slugify(query);
     const primaryLocation = location.split(',')[0]?.trim() || 'guanajuato';
     const locSlug = slugify(primaryLocation);
-    return `https://mx.computrabajo.com/trabajo-de-${querySlug}-en-${locSlug}?p=${pageNumber}`;
+    const params = new URLSearchParams({
+      by: 'publicationtime',
+      p: String(pageNumber),
+    });
+    if (onlyLast3Days) {
+      params.set('pubdate', '3');
+    }
+    return `https://mx.computrabajo.com/trabajo-de-${querySlug}-en-${locSlug}?${params.toString()}`;
   }
 
   private async collectCards(page: Page): Promise<ComputrabajoCard[]> {
@@ -415,6 +480,7 @@ export class ComputrabajoScraper extends BaseJobScraper {
         try {
           const parsed = new URL(href, 'https://mx.computrabajo.com');
           parsed.hash = '';
+          parsed.search = '';
           if (parsed.pathname.includes('/ofertas-de-trabajo/')) {
             unique.add(parsed.toString());
           }

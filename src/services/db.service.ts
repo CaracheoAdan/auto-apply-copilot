@@ -34,6 +34,7 @@ export type {
  */
 export class DbService {
   private readonly db: Database.Database;
+  private mutationVersion = 0;
 
   constructor(dbPath: string) {
     const dir = path.dirname(dbPath);
@@ -244,6 +245,7 @@ export class DbService {
       roleDetected: record.roleDetected ?? null,
       descriptionSnippet: record.descriptionSnippet ?? null,
     });
+    this.mutationVersion += 1;
   }
 
   /**
@@ -264,6 +266,9 @@ export class DbService {
            WHERE url = ?`,
         )
         .run(status, reason, status, url);
+      if (info.changes > 0) {
+        this.mutationVersion += 1;
+      }
       return info.changes > 0;
     }
 
@@ -279,6 +284,9 @@ export class DbService {
          WHERE url = ?`,
       )
       .run(status, status, url);
+    if (info.changes > 0) {
+      this.mutationVersion += 1;
+    }
     return info.changes > 0;
   }
 
@@ -328,6 +336,17 @@ export class DbService {
       )
       .run(...params);
 
+    if (info.changes > 0) {
+      this.mutationVersion += 1;
+    }
+    return info.changes > 0;
+  }
+
+  deleteApplicationById(id: number): boolean {
+    const info = this.db.prepare<[number]>('DELETE FROM applications WHERE id = ?').run(id);
+    if (info.changes > 0) {
+      this.mutationVersion += 1;
+    }
     return info.changes > 0;
   }
 
@@ -491,6 +510,7 @@ export class DbService {
            user_data_dir = excluded.user_data_dir`,
       )
       .run(platform, userDataDir);
+    this.mutationVersion += 1;
   }
 
   getPlatformSessions(): PlatformSessionRecord[] {
@@ -532,11 +552,13 @@ export class DbService {
            updated_at = datetime('now', 'localtime')`,
       )
       .run('profile_and_search', json);
+    this.mutationVersion += 1;
     return sanitized;
   }
 
   clearUserSettings(): void {
     this.db.prepare<[string]>('DELETE FROM bot_settings WHERE key = ?').run('profile_and_search');
+    this.mutationVersion += 1;
   }
 
   getDataVersion(): string {
@@ -556,7 +578,7 @@ export class DbService {
       )
       .get('profile_and_search');
 
-    return `${appVer?.c ?? 0}:${appVer?.m ?? ''}:${appVer?.maxId ?? 0}|${sessVer?.c ?? 0}:${sessVer?.m ?? ''}|${setVer?.u ?? ''}`;
+    return `${this.mutationVersion}|${appVer?.c ?? 0}:${appVer?.m ?? ''}:${appVer?.maxId ?? 0}|${sessVer?.c ?? 0}:${sessVer?.m ?? ''}|${setVer?.u ?? ''}`;
   }
 
   getRecentApplications(limit = 15): ApplicationRecord[] {
@@ -576,6 +598,9 @@ export class DbService {
   }): number {
     if (options.scope === 'all') {
       const info = this.db.prepare('DELETE FROM applications').run();
+      if (info.changes > 0) {
+        this.mutationVersion += 1;
+      }
       return info.changes;
     }
 
@@ -603,6 +628,9 @@ export class DbService {
     const info = this.db
       .prepare<string[]>(`DELETE FROM applications ${whereClause}`)
       .run(...params);
+    if (info.changes > 0) {
+      this.mutationVersion += 1;
+    }
     return info.changes;
   }
 

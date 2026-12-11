@@ -81,26 +81,42 @@ export class IndeedScraper extends BaseJobScraper {
     const { context, page } = await this.launchPersistentBrowser(this.config.headless);
 
     try {
-      for (const searchLocation of locations) {
+      for (const onlyLast3Days of [true, false]) {
         if (stats.planned >= maxJobsToEvaluate || this.interaction.isCancelled()) {
           break;
         }
+        this.interaction.log(
+          onlyLast3Days
+            ? '\n[Indeed Preview] Pasada 1: Priorizando vacantes de los últimos 3 días...'
+            : '\n[Indeed Preview] Cupo pendiente; ampliando búsqueda a vacantes más recientes...',
+        );
 
-        for (const query of this.config.searchQueries) {
+        for (const searchLocation of locations) {
           if (stats.planned >= maxJobsToEvaluate || this.interaction.isCancelled()) {
             break;
           }
 
-          this.interaction.log(
-            `\n[Indeed Preview] Buscando "${query}" en "${searchLocation}"...`,
-          );
-
-          for (let pageIdx = 0; pageIdx < 3; pageIdx++) {
+          for (const query of this.config.searchQueries) {
             if (stats.planned >= maxJobsToEvaluate || this.interaction.isCancelled()) {
               break;
             }
 
-            const searchUrl = this.buildSearchUrl(query, searchLocation, pageIdx * 10);
+            const tag = onlyLast3Days ? 'Últimos 3 días' : 'Más recientes';
+            this.interaction.log(
+              `\n[Indeed Preview | ${tag}] Buscando "${query}" en "${searchLocation}"...`,
+            );
+
+            for (let pageIdx = 0; pageIdx < 3; pageIdx++) {
+              if (stats.planned >= maxJobsToEvaluate || this.interaction.isCancelled()) {
+                break;
+              }
+
+              const searchUrl = this.buildSearchUrl(
+                query,
+                searchLocation,
+                pageIdx * 10,
+                onlyLast3Days,
+              );
             let cards: IndeedCard[] = [];
             try {
               await page.goto(searchUrl, { waitUntil: 'domcontentloaded' });
@@ -187,6 +203,7 @@ export class IndeedScraper extends BaseJobScraper {
               await humanDelay(1500, 2800);
             }
           }
+        }
         }
       }
 
@@ -283,26 +300,54 @@ export class IndeedScraper extends BaseJobScraper {
     try {
       let processedApplications = 0;
 
-      for (const searchLocation of this.config.searchLocations) {
-        if (processedApplications >= this.config.maxApplicationsPerRun || this.interaction.isCancelled()) {
+      for (const onlyLast3Days of [true, false]) {
+        if (
+          processedApplications >= this.config.maxApplicationsPerRun ||
+          this.interaction.isCancelled()
+        ) {
           break;
         }
+        this.interaction.log(
+          onlyLast3Days
+            ? '\n[Indeed] Pasada 1: Priorizando vacantes de los últimos 3 días...'
+            : '\n[Indeed] Cupo pendiente; ampliando búsqueda a vacantes más recientes...',
+        );
 
-        for (const query of this.config.searchQueries) {
-          if (processedApplications >= this.config.maxApplicationsPerRun || this.interaction.isCancelled()) {
+        for (const searchLocation of this.config.searchLocations) {
+          if (
+            processedApplications >= this.config.maxApplicationsPerRun ||
+            this.interaction.isCancelled()
+          ) {
             break;
           }
 
-          this.interaction.log(
-            `\n[Indeed] Buscando "${query}" en "${searchLocation}"...`,
-          );
-
-          for (let pageIdx = 0; pageIdx < 3; pageIdx++) {
-            if (processedApplications >= this.config.maxApplicationsPerRun || this.interaction.isCancelled()) {
+          for (const query of this.config.searchQueries) {
+            if (
+              processedApplications >= this.config.maxApplicationsPerRun ||
+              this.interaction.isCancelled()
+            ) {
               break;
             }
 
-            const searchUrl = this.buildSearchUrl(query, searchLocation, pageIdx * 10);
+            const tag = onlyLast3Days ? 'Últimos 3 días' : 'Más recientes';
+            this.interaction.log(
+              `\n[Indeed | ${tag}] Buscando "${query}" en "${searchLocation}"...`,
+            );
+
+            for (let pageIdx = 0; pageIdx < 3; pageIdx++) {
+              if (
+                processedApplications >= this.config.maxApplicationsPerRun ||
+                this.interaction.isCancelled()
+              ) {
+                break;
+              }
+
+              const searchUrl = this.buildSearchUrl(
+                query,
+                searchLocation,
+                pageIdx * 10,
+                onlyLast3Days,
+              );
             let cards: IndeedCard[] = [];
             try {
               await page.goto(searchUrl, { waitUntil: 'domcontentloaded' });
@@ -399,6 +444,7 @@ export class IndeedScraper extends BaseJobScraper {
             }
           }
         }
+        }
       }
 
       return stats;
@@ -407,13 +453,22 @@ export class IndeedScraper extends BaseJobScraper {
     }
   }
 
-  private buildSearchUrl(query: string, location: string, start: number): string {
+  buildSearchUrl(
+    query: string,
+    location: string,
+    start: number,
+    onlyLast3Days = true,
+  ): string {
     const params = new URLSearchParams({
       q: query,
       l: location,
       iafilter: '1',
+      sort: 'date',
       start: String(start),
     });
+    if (onlyLast3Days) {
+      params.set('fromage', '3');
+    }
     return `https://mx.indeed.com/jobs?${params.toString()}`;
   }
 
