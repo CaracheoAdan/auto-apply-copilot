@@ -3,13 +3,30 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getEffectiveProfileAndConfig } from '../config/profile.js';
-import type { JobPlatform } from '../scrapers/base.scraper.js';
-import { createScraper, SUPPORTED_PLATFORMS } from '../scrapers/factory.js';
+import { getEffectiveProfileAndConfig, getServerPort } from '../config/profile.js';
+import { createScraper } from '../scrapers/factory.js';
 import { AiService } from '../services/ai.service.js';
 import { CvService } from '../services/cv.service.js';
-import type { ApplicationStatus, DbService, UserBotSettings } from '../services/db.service.js';
+import type { DbService } from '../services/db.service.js';
+import {
+  isApplicationStatus,
+  isJobPlatform,
+  type JobPlatform,
+} from '../types/contracts.js';
 import { WebInteractionBridge } from '../utils/interaction.js';
+import {
+  assertPlainObject,
+  escapeCsvCell,
+  HttpError,
+  validateApplyPlannedPayload,
+  validateClearApplicationsPayload,
+  validateLoginPayload,
+  validatePaginationParams,
+  validatePatchApplicationPayload,
+  validatePreviewPayload,
+  validatePromptResponsePayload,
+  validateSettingsPayload,
+} from '../validation/schemas.js';
 
 interface ActiveTaskState {
   id: string;
@@ -30,20 +47,31 @@ interface CachedCvState {
   charCount: number;
 }
 
-const VALID_STATUSES: readonly ApplicationStatus[] = [
-  'planeada',
-  'descartada',
-  'lista_para_validar',
-  'enviada',
-];
-
-function isJobPlatform(value: unknown): value is JobPlatform {
-  return typeof value === 'string' && (SUPPORTED_PLATFORMS as readonly string[]).includes(value);
+interface RateBucket {
+  count: number;
+  resetAt: number;
 }
 
-function isApplicationStatus(value: unknown): value is ApplicationStatus {
-  return typeof value === 'string' && (VALID_STATUSES as readonly string[]).includes(value);
-}
+const ASSET_MIME_TYPES: Record<string, string> = {
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.svg': 'image/svg+xml; charset=utf-8',
+};
+
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+const HTML_CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' https://fonts.gstatic.com",
+  "img-src 'self' data:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "frame-ancestors 'none'",
+  "form-action 'self'",
+].join('; ');
 
 function resolvePublicDir(): string {
   const fromCwd = path.resolve(process.cwd(), 'public');
@@ -54,34 +82,52 @@ function resolvePublicDir(): string {
   return path.resolve(__dirname, '..', '..', 'public');
 }
 
-const ASSET_MIME_TYPES: Record<string, string> = {
-  '.css': 'text/css; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8',
-  '.svg': 'image/svg+xml; charset=utf-8',
-};
+function buildSecurityHeaders(isHtml = false): Record<string, string> {
+  const headers: Record<string, string> = {
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+    'Cross-Origin-Resource-Policy': 'same-origin',
+    'Cross-Origin-Opener-Policy': 'same-origin',
+    'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+    'Cache-Control': 'no-store',
+  };
+  if (isHtml) {
+    headers['Content-Security-Policy'] = HTML_CSP;
+  }
+  return headers;
+}
 
-function sendJson(res: http.ServerResponse, statusCode: number, payload: unknown): void {
+function sendJson(
+  res: http.ServerResponse,
+  statusCode: number,
+  payload: unknown,
+  extraHeaders?: Record<string, string>,
+): void {
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
+    ...buildSecurityHeaders(false),
     'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
+    ...extraHeaders,
   });
   res.end(body);
 }
 
-function csvCell(value: unknown): string {
-  const str = String(value ?? '').replace(/\r?\n/g, ' ');
-  return `"${str.replace(/"/g, '""')}"`;
+function parsePositiveSafeId(raw: string): number {
+  const id = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    throw new HttpError(400, 'ID de vacante inválido.');
+  }
+  return id;
 }
 
-function sanitizeStringArray(value: unknown): string[] | undefined {
-  if (!Array.isArray(value)) {
-    return undefined;
+function timingSafeTokenMatch(expected: string, provided: string): boolean {
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  const providedBuf = Buffer.from(provided, 'utf8');
+  if (expectedBuf.length !== providedBuf.length) {
+    return false;
   }
-  return value
-    .filter((item): item is string => typeof item === 'string')
-    .map((item) => item.trim())
-    .filter((item) => item.length > 0);
+  return crypto.timingSafeEqual(expectedBuf, providedBuf);
 }
 
 async function readBodyBuffer(req: http.IncomingMessage, maxBytes: number): Promise<Buffer> {
@@ -92,7 +138,7 @@ async function readBodyBuffer(req: http.IncomingMessage, maxBytes: number): Prom
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
     if (total > maxBytes) {
-      throw new Error(`El cuerpo de la petición excede el límite de ${maxBytes} bytes.`);
+      throw new HttpError(413, `El cuerpo de la petición excede el límite de ${maxBytes} bytes.`);
     }
     chunks.push(buf);
   }
@@ -100,12 +146,26 @@ async function readBodyBuffer(req: http.IncomingMessage, maxBytes: number): Prom
   return Buffer.concat(chunks);
 }
 
-async function readJsonBody<T>(req: http.IncomingMessage): Promise<T> {
+async function readJsonObjectBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
   const buf = await readBodyBuffer(req, 1024 * 1024);
   if (buf.length === 0) {
-    return {} as T;
+    return {};
   }
-  return JSON.parse(buf.toString('utf8')) as T;
+  const contentType =
+    String(req.headers['content-type'] ?? '')
+      .split(';')[0]
+      ?.trim()
+      .toLowerCase() ?? '';
+  if (contentType !== 'application/json') {
+    throw new HttpError(415, 'Content-Type inválido. Se requiere application/json.');
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(buf.toString('utf8'));
+  } catch {
+    throw new HttpError(400, 'El cuerpo de la petición no es un JSON válido.');
+  }
+  return assertPlainObject(parsed);
 }
 
 export interface StartedWebServer {
@@ -115,38 +175,135 @@ export interface StartedWebServer {
 }
 
 /**
- * Inicia el Panel Web Local (http://127.0.0.1:PORT) para subir cv.pdf,
- * abrir sesiones en LinkedIn/Indeed/Computrabajo, previsualizar postulaciones
- * y ejecutar el bot Human-in-the-loop.
+ * Inicia el Panel Web Local (http://127.0.0.1:PORT) con aislamiento anti-CSRF,
+ * validación estricta de fronteras, cabeceras de seguridad y control Human-in-the-loop.
  */
 export async function startWebServer(deps: {
   db: DbService;
   port?: number;
 }): Promise<StartedWebServer> {
   const { db } = deps;
-  const port = deps.port ?? (Number.parseInt(process.env.PORT ?? '3000', 10) || 3000);
+  const requestedPort = deps.port ?? getServerPort();
   const cvService = new CvService();
   const publicDir = resolvePublicDir();
   const publicHtmlPath = path.join(publicDir, 'index.html');
   const publicAssetsDir = path.join(publicDir, 'assets');
+  const publicAssetsRealDir = fs.existsSync(publicAssetsDir)
+    ? fs.realpathSync(publicAssetsDir)
+    : publicAssetsDir;
+  const csrfToken = crypto.randomBytes(24).toString('hex');
 
+  let actualPort = requestedPort;
   let activeTask: ActiveTaskState | null = null;
   let cachedCv: CachedCvState | null = null;
+  const rateBuckets = new Map<string, RateBucket>();
+
+  function isAllowedHost(hostHeader: string | undefined): boolean {
+    if (!hostHeader) {
+      return false;
+    }
+    const lower = hostHeader.trim().toLowerCase();
+    const expected = [`127.0.0.1:${actualPort}`, `localhost:${actualPort}`];
+    if (actualPort === 80) {
+      expected.push('127.0.0.1', 'localhost');
+    }
+    return expected.includes(lower);
+  }
+
+  function isAllowedOrigin(originHeader: string): boolean {
+    const lower = originHeader.trim().toLowerCase();
+    const expected = [`http://127.0.0.1:${actualPort}`, `http://localhost:${actualPort}`];
+    if (actualPort === 80) {
+      expected.push('http://127.0.0.1', 'http://localhost');
+    }
+    return expected.includes(lower);
+  }
+
+  function assertRequestSecurity(req: http.IncomingMessage, pathname: string, method: string): void {
+    if (!isAllowedHost(req.headers.host)) {
+      throw new HttpError(403, 'Cabecera Host no autorizada.');
+    }
+
+    if (!pathname.startsWith('/api/')) {
+      return;
+    }
+
+    const fetchSiteHeader = req.headers['sec-fetch-site'];
+    if (typeof fetchSiteHeader === 'string') {
+      const normalized = fetchSiteHeader.trim().toLowerCase();
+      if (normalized !== 'same-origin' && normalized !== 'none') {
+        throw new HttpError(403, 'Solicitud bloqueada por política Sec-Fetch-Site.');
+      }
+    }
+
+    const originHeader = req.headers.origin;
+    if (typeof originHeader === 'string' && !isAllowedOrigin(originHeader)) {
+      throw new HttpError(403, 'Origen no autorizado.');
+    }
+
+    if (MUTATING_METHODS.has(method)) {
+      const rawToken = req.headers['x-copilot-token'];
+      const provided = typeof rawToken === 'string' ? rawToken.trim() : '';
+      if (!provided || !timingSafeTokenMatch(csrfToken, provided)) {
+        throw new HttpError(403, 'Token anti-CSRF inválido o ausente.');
+      }
+    }
+  }
+
+  function enforceRateLimit(bucketKey: string, res: http.ServerResponse, maxPerMin = 25): boolean {
+    const now = Date.now();
+    if (rateBuckets.size > 20) {
+      for (const [key, entry] of rateBuckets) {
+        if (entry.resetAt <= now) {
+          rateBuckets.delete(key);
+        }
+      }
+    }
+    const existing = rateBuckets.get(bucketKey);
+    if (!existing || existing.resetAt <= now) {
+      rateBuckets.set(bucketKey, { count: 1, resetAt: now + 60_000 });
+      return true;
+    }
+    if (existing.count >= maxPerMin) {
+      const retrySec = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+      sendJson(
+        res,
+        429,
+        { error: `Demasiadas solicitudes en ${bucketKey}. Espera ${retrySec}s.` },
+        { 'Retry-After': String(retrySec), Connection: 'close' },
+      );
+      return false;
+    }
+    existing.count += 1;
+    return true;
+  }
 
   async function getCvSnapshot(): Promise<{
     exists: boolean;
     filePath: string;
+    fileName: string;
+    mtimeMs: number;
     charCount: number;
     previewText: string;
     fullText: string;
     error?: string;
   }> {
     const { profile } = getEffectiveProfileAndConfig(db);
-    if (!fs.existsSync(profile.cvPath)) {
+    const fileName = path.basename(profile.cvPath);
+
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.stat(profile.cvPath);
+      if (!stat.isFile()) {
+        throw new Error('Not a file');
+      }
+    } catch {
       cachedCv = null;
       return {
         exists: false,
         filePath: profile.cvPath,
+        fileName,
+        mtimeMs: 0,
         charCount: 0,
         previewText: '',
         fullText: '',
@@ -154,7 +311,6 @@ export async function startWebServer(deps: {
     }
 
     try {
-      const stat = fs.statSync(profile.cvPath);
       if (
         cachedCv &&
         cachedCv.filePath === profile.cvPath &&
@@ -164,6 +320,8 @@ export async function startWebServer(deps: {
         return {
           exists: true,
           filePath: cachedCv.filePath,
+          fileName,
+          mtimeMs: stat.mtimeMs,
           charCount: cachedCv.charCount,
           previewText: cachedCv.text.slice(0, 1800),
           fullText: cachedCv.text,
@@ -181,19 +339,24 @@ export async function startWebServer(deps: {
       return {
         exists: true,
         filePath: loaded.filePath,
+        fileName,
+        mtimeMs: stat.mtimeMs,
         charCount: loaded.charCount,
         previewText: loaded.text.slice(0, 1800),
         fullText: loaded.text,
       };
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
+      const rawMsg = error instanceof Error ? error.message : String(error);
+      const safeMsg = rawMsg.split(profile.cvPath).join(fileName);
       return {
         exists: true,
         filePath: profile.cvPath,
+        fileName,
+        mtimeMs: stat.mtimeMs,
         charCount: 0,
         previewText: '',
         fullText: '',
-        error: msg,
+        error: safeMsg,
       };
     }
   }
@@ -201,11 +364,33 @@ export async function startWebServer(deps: {
   function ensureNoRunningTask(res: http.ServerResponse): boolean {
     if (activeTask && activeTask.status === 'running') {
       sendJson(res, 409, {
-        error: `Ya hay una tarea en curso (${activeTask.label}). Complétala o responde al aviso pendiente primero.`,
+        error: `Ya hay una tarea en curso (${activeTask.label}). Complétala o deténla primero.`,
       });
       return false;
     }
     return true;
+  }
+
+  async function requireAiAndCvReady(res: http.ServerResponse): Promise<{
+    profile: ReturnType<typeof getEffectiveProfileAndConfig>['profile'];
+    config: ReturnType<typeof getEffectiveProfileAndConfig>['config'];
+    cvFullText: string;
+  } | null> {
+    const { profile, config } = getEffectiveProfileAndConfig(db);
+    if (!config.geminiApiKey || config.geminiApiKey === 'tu_api_key_de_google_ai_studio') {
+      sendJson(res, 400, { error: 'GEMINI_API_KEY no está configurada en .env.' });
+      return null;
+    }
+
+    const cv = await getCvSnapshot();
+    if (!cv.exists || !cv.fullText) {
+      sendJson(res, 400, {
+        error: cv.error ?? 'Primero sube tu archivo cv.pdf antes de continuar.',
+      });
+      return null;
+    }
+
+    return { profile, config, cvFullText: cv.fullText };
   }
 
   function launchBackgroundTask(
@@ -256,25 +441,33 @@ export async function startWebServer(deps: {
   const server = http.createServer(async (req, res) => {
     try {
       const method = req.method ?? 'GET';
-      const parsedUrl = new URL(req.url ?? '/', `http://127.0.0.1:${port}`);
+      const parsedUrl = new URL(req.url ?? '/', `http://127.0.0.1:${actualPort}`);
       const pathname = parsedUrl.pathname;
 
-      // 1. Servir UI HTML
+      assertRequestSecurity(req, pathname, method);
+
+      // 1. Servir UI HTML con inyección de token anti-CSRF y CSP estricta
       if (method === 'GET' && pathname === '/') {
-        if (!fs.existsSync(publicHtmlPath)) {
+        let rawHtml: string;
+        try {
+          rawHtml = await fs.promises.readFile(publicHtmlPath, 'utf8');
+        } catch {
           sendJson(res, 404, { error: 'No se encontró public/index.html' });
           return;
         }
-        const html = await fs.promises.readFile(publicHtmlPath, 'utf8');
+        const html = rawHtml.replace(
+          '<meta name="copilot-csrf" content="" />',
+          `<meta name="copilot-csrf" content="${csrfToken}" />`,
+        );
         res.writeHead(200, {
+          ...buildSecurityHeaders(true),
           'Content-Type': 'text/html; charset=utf-8',
-          'Cache-Control': 'no-store',
         });
         res.end(html);
         return;
       }
 
-      // 1b. Servir assets estáticos seguros bajo /assets/
+      // 1b. Servir assets estáticos seguros bajo /assets/ (asíncrono + realpath anti-symlink)
       if (method === 'GET' && pathname.startsWith('/assets/')) {
         const rawUrl = req.url ?? '';
         if (rawUrl.includes('..') || pathname.includes('..') || pathname.includes('\\')) {
@@ -285,37 +478,70 @@ export async function startWebServer(deps: {
         const relativeAsset = pathname.slice('/assets/'.length);
         const resolvedAsset = path.resolve(publicAssetsDir, relativeAsset);
         const assetsRootPrefix = `${publicAssetsDir}${path.sep}`;
-        if (
-          !relativeAsset ||
-          !resolvedAsset.startsWith(assetsRootPrefix) ||
-          !fs.existsSync(resolvedAsset) ||
-          !fs.statSync(resolvedAsset).isFile()
-        ) {
+        if (!relativeAsset || !resolvedAsset.startsWith(assetsRootPrefix)) {
           sendJson(res, 404, { error: 'Recurso no encontrado.' });
           return;
         }
 
-        const ext = path.extname(resolvedAsset).toLowerCase();
+        let realAsset: string;
+        try {
+          realAsset = await fs.promises.realpath(resolvedAsset);
+          const stat = await fs.promises.stat(realAsset);
+          if (!stat.isFile()) {
+            sendJson(res, 404, { error: 'Recurso no encontrado.' });
+            return;
+          }
+        } catch {
+          sendJson(res, 404, { error: 'Recurso no encontrado.' });
+          return;
+        }
+
+        const realRootPrefix = `${publicAssetsRealDir}${path.sep}`;
+        if (!realAsset.startsWith(realRootPrefix)) {
+          sendJson(res, 403, { error: 'Acceso denegado.' });
+          return;
+        }
+
+        const ext = path.extname(realAsset).toLowerCase();
         const mimeType = ASSET_MIME_TYPES[ext];
         if (!mimeType) {
           sendJson(res, 403, { error: 'Tipo de archivo no permitido.' });
           return;
         }
 
-        const assetContent = await fs.promises.readFile(resolvedAsset);
+        const assetContent = await fs.promises.readFile(realAsset);
         res.writeHead(200, {
+          ...buildSecurityHeaders(false),
           'Content-Type': mimeType,
-          'Cache-Control': 'no-store',
         });
         res.end(assetContent);
         return;
       }
 
-      // 2. Estado completo del Dashboard
+      // 2. Estado completo del Dashboard con soporte ETag / 304
       if (method === 'GET' && pathname === '/api/state') {
-        const { profile, config, hasCustomSettings } = getEffectiveProfileAndConfig(db);
         const cv = await getCvSnapshot();
-        const sessions = db.getPlatformSessions();
+        const dataVersion = db.getDataVersion();
+        const taskFingerprint = activeTask
+          ? `${activeTask.id}:${activeTask.status}:${activeTask.bridge.getLogSequence()}:${activeTask.bridge.getPendingPrompt()?.id ?? ''}:${activeTask.error ?? ''}`
+          : 'none';
+        const rawFingerprint = `${dataVersion}|${cv.exists}:${cv.mtimeMs}:${cv.charCount}:${cv.error ?? ''}|${taskFingerprint}`;
+        const etag = `W/"${crypto.createHash('sha1').update(rawFingerprint).digest('hex')}"`;
+
+        if (req.headers['if-none-match'] === etag) {
+          res.writeHead(304, {
+            ...buildSecurityHeaders(false),
+            ETag: etag,
+          });
+          res.end();
+          return;
+        }
+
+        const { profile, config, hasCustomSettings } = getEffectiveProfileAndConfig(db);
+        const sessions = db.getPlatformSessions().map((s) => ({
+          platform: s.platform,
+          last_login_at: s.last_login_at,
+        }));
         const statsByPlatform = db.getStatsByPlatform();
         const totals = db.getStats();
         const applications = db.getApplications({ limit: 250 });
@@ -324,51 +550,89 @@ export async function startWebServer(deps: {
           config.geminiApiKey && config.geminiApiKey !== 'tu_api_key_de_google_ai_studio',
         );
 
+        sendJson(
+          res,
+          200,
+          {
+            cv: {
+              exists: cv.exists,
+              fileName: cv.fileName,
+              charCount: cv.charCount,
+              previewText: cv.previewText,
+              error: cv.error,
+            },
+            sessions,
+            config: {
+              geminiConfigured,
+              geminiModel: config.geminiModel,
+              searchQueries: config.searchQueries,
+              searchLocations: config.searchLocations,
+              allowRemote: profile.allowRemote,
+              excludedRoles: profile.excludedRoles,
+              maxApplicationsPerRun: config.maxApplicationsPerRun,
+              expectedSalary: profile.expectedSalary,
+              minVisibleSalary: profile.minVisibleSalary,
+              yearsOfExperience: profile.yearsOfExperience,
+              candidateName: profile.fullName,
+              customProfileNotes: profile.customProfileNotes,
+              hasCustomSettings,
+            },
+            statsByPlatform,
+            totals,
+            applications,
+            activeTask: activeTask
+              ? {
+                  id: activeTask.id,
+                  kind: activeTask.kind,
+                  label: activeTask.label,
+                  status: activeTask.status,
+                  startedAt: activeTask.startedAt,
+                  finishedAt: activeTask.finishedAt,
+                  error: activeTask.error,
+                  logs: activeTask.bridge.getLogs(),
+                  pendingPrompt: activeTask.bridge.getPendingPrompt(),
+                }
+              : null,
+          },
+          { ETag: etag },
+        );
+        return;
+      }
+
+      // 2b. Listado paginado de vacantes
+      if (method === 'GET' && pathname === '/api/applications') {
+        const filters = validatePaginationParams(parsedUrl.searchParams);
+        const items = db.getApplications(filters);
+        const total = db.getApplicationsCount({
+          platform: filters.platform,
+          status: filters.status,
+        });
         sendJson(res, 200, {
-          cv: {
-            exists: cv.exists,
-            filePath: cv.filePath,
-            charCount: cv.charCount,
-            previewText: cv.previewText,
-            error: cv.error,
-          },
-          sessions,
-          config: {
-            geminiConfigured,
-            geminiModel: config.geminiModel,
-            searchQueries: config.searchQueries,
-            searchLocations: config.searchLocations,
-            allowRemote: profile.allowRemote,
-            excludedRoles: profile.excludedRoles,
-            maxApplicationsPerRun: config.maxApplicationsPerRun,
-            expectedSalary: profile.expectedSalary,
-            minVisibleSalary: profile.minVisibleSalary,
-            yearsOfExperience: profile.yearsOfExperience,
-            candidateName: profile.fullName,
-            customProfileNotes: profile.customProfileNotes,
-            hasCustomSettings,
-          },
-          statsByPlatform,
-          totals,
-          applications,
-          activeTask: activeTask
-            ? {
-                id: activeTask.id,
-                kind: activeTask.kind,
-                label: activeTask.label,
-                status: activeTask.status,
-                startedAt: activeTask.startedAt,
-                finishedAt: activeTask.finishedAt,
-                error: activeTask.error,
-                logs: activeTask.bridge.getLogs(),
-                pendingPrompt: activeTask.bridge.getPendingPrompt(),
-              }
-            : null,
+          items,
+          total,
+          limit: filters.limit,
+          offset: filters.offset,
         });
         return;
       }
 
-      // 2b. Leer, guardar o restablecer configuración personalizada (puestos, estados/ciudades, carrera)
+      // 2b-bis. Limpiar historial de vacantes (conservando enviadas, por filtro o todo)
+      if (method === 'DELETE' && pathname === '/api/applications') {
+        if (!enforceRateLimit('clear-apps', res, 20)) {
+          return;
+        }
+        if (!ensureNoRunningTask(res)) {
+          return;
+        }
+
+        const rawBody = await readJsonObjectBody(req);
+        const payload = validateClearApplicationsPayload(rawBody);
+        const deletedCount = db.clearApplications(payload);
+        sendJson(res, 200, { ok: true, deletedCount });
+        return;
+      }
+
+      // 2c. Leer, guardar o restablecer configuración personalizada
       if (method === 'GET' && pathname === '/api/settings') {
         const { profile, config, hasCustomSettings } = getEffectiveProfileAndConfig(db);
         sendJson(res, 200, {
@@ -389,58 +653,17 @@ export async function startWebServer(deps: {
       }
 
       if (method === 'PUT' && pathname === '/api/settings') {
-        const body = await readJsonBody<{
-          candidateName?: unknown;
-          searchQueries?: unknown;
-          searchLocations?: unknown;
-          allowRemote?: unknown;
-          excludedRoles?: unknown;
-          expectedSalary?: unknown;
-          minVisibleSalary?: unknown;
-          yearsOfExperience?: unknown;
-          customProfileNotes?: unknown;
-        }>(req);
-
-        const nextQueries = sanitizeStringArray(body.searchQueries);
-        const nextLocations = sanitizeStringArray(body.searchLocations);
-        const nextExcluded = sanitizeStringArray(body.excludedRoles);
-
-        if (nextQueries && nextQueries.length === 0) {
-          sendJson(res, 400, { error: 'Agrega al menos un puesto o palabra clave para buscar.' });
-          return;
-        }
-        if (nextLocations && nextLocations.length === 0) {
-          sendJson(res, 400, { error: 'Agrega al menos una ciudad o estado donde buscar.' });
-          return;
-        }
+        const rawBody = await readJsonObjectBody(req);
+        const currentEffective = getEffectiveProfileAndConfig(db).profile;
+        const validated = validateSettingsPayload(rawBody, {
+          expectedSalary: currentEffective.expectedSalary,
+          minVisibleSalary: currentEffective.minVisibleSalary,
+        });
 
         const existing = db.getUserSettings();
-        const updated: UserBotSettings = {
-          ...existing,
-          ...(typeof body.candidateName === 'string' && body.candidateName.trim().length > 0
-            ? { candidateName: body.candidateName.trim() }
-            : {}),
-          ...(nextQueries ? { searchQueries: nextQueries } : {}),
-          ...(nextLocations ? { searchLocations: nextLocations } : {}),
-          ...(typeof body.allowRemote === 'boolean' ? { allowRemote: body.allowRemote } : {}),
-          ...(nextExcluded !== undefined ? { excludedRoles: nextExcluded } : {}),
-          ...(typeof body.expectedSalary === 'number' && body.expectedSalary > 0
-            ? { expectedSalary: Math.round(body.expectedSalary) }
-            : {}),
-          ...(typeof body.minVisibleSalary === 'number' && body.minVisibleSalary > 0
-            ? { minVisibleSalary: Math.round(body.minVisibleSalary) }
-            : {}),
-          ...(typeof body.yearsOfExperience === 'number' &&
-          Number.isFinite(body.yearsOfExperience) &&
-          body.yearsOfExperience >= 0
-            ? { yearsOfExperience: Math.min(40, Math.round(body.yearsOfExperience)) }
-            : {}),
-          ...(typeof body.customProfileNotes === 'string'
-            ? { customProfileNotes: body.customProfileNotes.trim() }
-            : {}),
-        };
-
+        const updated = { ...existing, ...validated };
         db.saveUserSettings(updated);
+
         const effective = getEffectiveProfileAndConfig(db);
         sendJson(res, 200, {
           ok: true,
@@ -466,59 +689,82 @@ export async function startWebServer(deps: {
         return;
       }
 
-      // 3. Subir cv.pdf directo desde el navegador
+      // 3. Subir cv.pdf de forma atómica (validando PDF en memoria antes de tocar disco)
       if (method === 'POST' && pathname === '/api/cv') {
-        const { profile } = getEffectiveProfileAndConfig(db);
-        const buf = await readBodyBuffer(req, 15 * 1024 * 1024);
-
-        if (buf.length < 5 || !buf.subarray(0, 5).equals(Buffer.from('%PDF-'))) {
-          sendJson(res, 400, {
-            error: 'El archivo enviado no parece ser un PDF válido (encabezado %PDF- ausente).',
-          });
+        if (!enforceRateLimit('cv-upload', res, 20)) {
+          return;
+        }
+        if (!ensureNoRunningTask(res)) {
           return;
         }
 
-        fs.mkdirSync(path.dirname(profile.cvPath), { recursive: true });
-        await fs.promises.writeFile(profile.cvPath, buf);
-        cachedCv = null;
+        const cvContentType =
+          String(req.headers['content-type'] ?? '')
+            .split(';')[0]
+            ?.trim()
+            .toLowerCase() ?? '';
+        if (cvContentType !== 'application/pdf') {
+          throw new HttpError(415, 'Content-Type inválido. Se requiere application/pdf.');
+        }
 
-        const loaded = await cvService.loadCv(profile.cvPath);
-        const stat = fs.statSync(profile.cvPath);
+        const { profile } = getEffectiveProfileAndConfig(db);
+        const buf = await readBodyBuffer(req, 15 * 1024 * 1024);
+
+        let parsed: { text: string; charCount: number };
+        try {
+          parsed = await cvService.parseBuffer(buf, path.basename(profile.cvPath));
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'PDF inválido.';
+          throw new HttpError(400, msg);
+        }
+
+        const cvDir = path.dirname(profile.cvPath);
+        await fs.promises.mkdir(cvDir, { recursive: true });
+        const tmpPath = path.join(cvDir, `.cv-${crypto.randomUUID()}.tmp`);
+
+        try {
+          await fs.promises.writeFile(tmpPath, buf);
+          await fs.promises.rename(tmpPath, profile.cvPath);
+        } catch (writeErr) {
+          await fs.promises.unlink(tmpPath).catch(() => {});
+          throw writeErr;
+        }
+
+        cachedCv = null;
+        const stat = await fs.promises.stat(profile.cvPath);
         cachedCv = {
           mtimeMs: stat.mtimeMs,
           size: stat.size,
-          filePath: loaded.filePath,
-          text: loaded.text,
-          charCount: loaded.charCount,
+          filePath: profile.cvPath,
+          text: parsed.text,
+          charCount: parsed.charCount,
         };
 
         sendJson(res, 200, {
           ok: true,
-          filePath: loaded.filePath,
-          charCount: loaded.charCount,
-          previewText: loaded.text.slice(0, 1800),
+          fileName: path.basename(profile.cvPath),
+          charCount: parsed.charCount,
+          previewText: parsed.text.slice(0, 1800),
         });
         return;
       }
 
       // 4. Iniciar sesión manual en una plataforma
       if (method === 'POST' && pathname === '/api/login') {
+        if (!enforceRateLimit('bot-launch', res, 25)) {
+          return;
+        }
         if (!ensureNoRunningTask(res)) {
           return;
         }
-        const body = await readJsonBody<{ platform?: unknown }>(req);
-        if (!isJobPlatform(body.platform)) {
-          sendJson(res, 400, {
-            error: 'Plataforma inválida. Usa linkedin, indeed o computrabajo.',
-          });
-          return;
-        }
-
-        const platform = body.platform;
+        const rawBody = await readJsonObjectBody(req);
+        const { platform } = validateLoginPayload(rawBody);
         const { profile, config } = getEffectiveProfileAndConfig(db);
 
         const task = launchBackgroundTask('login', `Login manual en ${platform}`, async (bridge) => {
-          const ai = new AiService(config.geminiApiKey, config.geminiModel, profile);
+          const ai = new AiService(config.geminiApiKey, config.geminiModel, profile, '', {
+            isCancelled: () => bridge.isCancelled(),
+          });
           const scraper = createScraper(platform, {
             profile,
             config,
@@ -535,61 +781,43 @@ export async function startWebServer(deps: {
 
       // 5. Vista Previa (Dry-Run) por plataformas seleccionadas
       if (method === 'POST' && pathname === '/api/preview') {
+        if (!enforceRateLimit('bot-launch', res, 25)) {
+          return;
+        }
         if (!ensureNoRunningTask(res)) {
           return;
         }
 
-        const { profile, config } = getEffectiveProfileAndConfig(db);
-        if (!config.geminiApiKey || config.geminiApiKey === 'tu_api_key_de_google_ai_studio') {
-          sendJson(res, 400, {
-            error: 'GEMINI_API_KEY no está configurada en .env.',
-          });
+        const ready = await requireAiAndCvReady(res);
+        if (!ready) {
           return;
         }
 
-        const cv = await getCvSnapshot();
-        if (!cv.exists || !cv.fullText) {
-          sendJson(res, 400, {
-            error: cv.error ?? 'Primero sube tu archivo cv.pdf antes de ejecutar la vista previa.',
-          });
-          return;
-        }
-
-        const body = await readJsonBody<{
-          platforms?: unknown;
-          locations?: unknown;
-          maxPerPlatform?: unknown;
-        }>(req);
-        const requested = Array.isArray(body.platforms)
-          ? body.platforms.filter((p): p is JobPlatform => isJobPlatform(p))
-          : [];
-        const platforms: JobPlatform[] =
-          requested.length > 0 ? requested : ['linkedin', 'indeed', 'computrabajo'];
-        const requestedLocations = Array.isArray(body.locations)
-          ? body.locations
-              .filter((loc): loc is string => typeof loc === 'string' && loc.trim().length > 0)
-              .map((loc) => loc.trim())
-          : [];
-        const locations =
-          requestedLocations.length > 0 ? requestedLocations : config.searchLocations;
-        const maxPerPlatform =
-          typeof body.maxPerPlatform === 'number' && body.maxPerPlatform > 0
-            ? Math.min(25, Math.floor(body.maxPerPlatform))
-            : Math.min(5, config.maxApplicationsPerRun);
+        const rawBody = await readJsonObjectBody(req);
+        const { platforms, locations, maxPerPlatform } = validatePreviewPayload(rawBody, {
+          searchLocations: ready.config.searchLocations,
+          maxApplicationsPerRun: ready.config.maxApplicationsPerRun,
+        });
 
         const task = launchBackgroundTask(
           'preview',
           `Vista previa en ${platforms.join(', ')} (${locations.join(' | ')})`,
           async (bridge) => {
-            const ai = new AiService(config.geminiApiKey, config.geminiModel, profile, cv.fullText);
+            const ai = new AiService(
+              ready.config.geminiApiKey,
+              ready.config.geminiModel,
+              ready.profile,
+              ready.cvFullText,
+              { isCancelled: () => bridge.isCancelled() },
+            );
             for (const platform of platforms) {
               if (bridge.isCancelled()) {
                 break;
               }
               bridge.log(`\n=== Iniciando Vista Previa en ${platform.toUpperCase()} ===`);
               const scraper = createScraper(platform, {
-                profile,
-                config,
+                profile: ready.profile,
+                config: ready.config,
                 ai,
                 db,
                 interaction: bridge,
@@ -609,11 +837,14 @@ export async function startWebServer(deps: {
       // 6. Postular a una vacante específica desde la Vista Previa
       const applyMatch = pathname.match(/^\/api\/apply\/(\d+)$/);
       if (method === 'POST' && applyMatch && applyMatch[1]) {
+        if (!enforceRateLimit('bot-launch', res, 25)) {
+          return;
+        }
         if (!ensureNoRunningTask(res)) {
           return;
         }
 
-        const appId = Number.parseInt(applyMatch[1], 10);
+        const appId = parsePositiveSafeId(applyMatch[1]);
         const record = db.getApplicationById(appId);
         if (!record) {
           sendJson(res, 404, { error: 'Vacante no encontrada en SQLite.' });
@@ -624,15 +855,8 @@ export async function startWebServer(deps: {
           return;
         }
 
-        const { profile, config } = getEffectiveProfileAndConfig(db);
-        if (!config.geminiApiKey || config.geminiApiKey === 'tu_api_key_de_google_ai_studio') {
-          sendJson(res, 400, { error: 'GEMINI_API_KEY no está configurada en .env.' });
-          return;
-        }
-
-        const cv = await getCvSnapshot();
-        if (!cv.exists || !cv.fullText) {
-          sendJson(res, 400, { error: cv.error ?? 'Primero sube tu archivo cv.pdf.' });
+        const ready = await requireAiAndCvReady(res);
+        if (!ready) {
           return;
         }
 
@@ -641,10 +865,16 @@ export async function startWebServer(deps: {
           'apply',
           `Postulación asistida: ${record.title} (${platform})`,
           async (bridge) => {
-            const ai = new AiService(config.geminiApiKey, config.geminiModel, profile, cv.fullText);
+            const ai = new AiService(
+              ready.config.geminiApiKey,
+              ready.config.geminiModel,
+              ready.profile,
+              ready.cvFullText,
+              { isCancelled: () => bridge.isCancelled() },
+            );
             const scraper = createScraper(platform, {
-              profile,
-              config,
+              profile: ready.profile,
+              config: ready.config,
               ai,
               db,
               interaction: bridge,
@@ -665,28 +895,25 @@ export async function startWebServer(deps: {
 
       // 7. Postular en lote a las vacantes planeadas (Human-in-the-loop)
       if (method === 'POST' && pathname === '/api/apply-planned') {
+        if (!enforceRateLimit('bot-launch', res, 25)) {
+          return;
+        }
         if (!ensureNoRunningTask(res)) {
           return;
         }
 
-        const { profile, config } = getEffectiveProfileAndConfig(db);
-        if (!config.geminiApiKey || config.geminiApiKey === 'tu_api_key_de_google_ai_studio') {
-          sendJson(res, 400, { error: 'GEMINI_API_KEY no está configurada en .env.' });
+        const rawBody = await readJsonObjectBody(req);
+        const { platform: filterPlatform } = validateApplyPlannedPayload(rawBody);
+
+        const ready = await requireAiAndCvReady(res);
+        if (!ready) {
           return;
         }
 
-        const cv = await getCvSnapshot();
-        if (!cv.exists || !cv.fullText) {
-          sendJson(res, 400, { error: cv.error ?? 'Primero sube tu archivo cv.pdf.' });
-          return;
-        }
-
-        const body = await readJsonBody<{ platform?: unknown }>(req);
-        const filterPlatform = isJobPlatform(body.platform) ? body.platform : undefined;
         const planned = db.getApplications({
           platform: filterPlatform,
           status: 'planeada',
-          limit: config.maxApplicationsPerRun,
+          limit: ready.config.maxApplicationsPerRun,
         });
 
         if (planned.length === 0) {
@@ -700,7 +927,13 @@ export async function startWebServer(deps: {
           'apply',
           `Postulación a ${planned.length} vacantes planeadas`,
           async (bridge) => {
-            const ai = new AiService(config.geminiApiKey, config.geminiModel, profile, cv.fullText);
+            const ai = new AiService(
+              ready.config.geminiApiKey,
+              ready.config.geminiModel,
+              ready.profile,
+              ready.cvFullText,
+              { isCancelled: () => bridge.isCancelled() },
+            );
             for (const record of planned) {
               if (bridge.isCancelled()) {
                 break;
@@ -710,8 +943,8 @@ export async function startWebServer(deps: {
               }
               bridge.log(`\n>>> Iniciando asistencia para: ${record.title} (${record.platform})`);
               const scraper = createScraper(record.platform, {
-                profile,
-                config,
+                profile: ready.profile,
+                config: ready.config,
                 ai,
                 db,
                 interaction: bridge,
@@ -731,11 +964,15 @@ export async function startWebServer(deps: {
         return;
       }
 
-      // 8. Exportar historial / Mis Postulaciones en CSV (UTF-8 con BOM para Excel)
+      // 8. Exportar historial / Mis Postulaciones en CSV (UTF-8 con BOM + anti-formula injection)
       if (method === 'GET' && pathname === '/api/applications/export.csv') {
         const statusParam = parsedUrl.searchParams.get('status');
-        const statusFilter = isApplicationStatus(statusParam) ? statusParam : undefined;
-        const rows = db.getApplications({ status: statusFilter, limit: 1000 });
+        if (statusParam !== null && statusParam !== '' && !isApplicationStatus(statusParam)) {
+          throw new HttpError(400, 'Parámetro status inválido para exportación CSV.');
+        }
+        const statusFilter =
+          statusParam && isApplicationStatus(statusParam) ? statusParam : undefined;
+        const rows = db.getApplications({ status: statusFilter, limit: 5000 });
 
         const headers = [
           'Fecha Postulación',
@@ -752,7 +989,7 @@ export async function startWebServer(deps: {
           'URL',
         ];
 
-        const lines = [headers.map(csvCell).join(',')];
+        const lines = [headers.map(escapeCsvCell).join(',')];
         for (const r of rows) {
           lines.push(
             [
@@ -769,46 +1006,32 @@ export async function startWebServer(deps: {
               r.reason ?? '',
               r.url,
             ]
-              .map(csvCell)
+              .map(escapeCsvCell)
               .join(','),
           );
         }
 
         const csvBody = `\uFEFF${lines.join('\r\n')}`;
         res.writeHead(200, {
+          ...buildSecurityHeaders(false),
           'Content-Type': 'text/csv; charset=utf-8',
           'Content-Disposition': 'attachment; filename="mis-postulaciones.csv"',
-          'Cache-Control': 'no-store',
         });
         res.end(csvBody);
         return;
       }
 
-      // 8b. Actualizar estado y/o notas manualmente en SQLite
+      // 8b. Actualizar atómicamente estado y/o notas en SQLite
       const patchMatch = pathname.match(/^\/api\/applications\/(\d+)$/);
       if (method === 'PATCH' && patchMatch && patchMatch[1]) {
-        const appId = Number.parseInt(patchMatch[1], 10);
-        const body = await readJsonBody<{ status?: unknown; reason?: unknown; notes?: unknown }>(req);
+        const appId = parsePositiveSafeId(patchMatch[1]);
+        const rawBody = await readJsonObjectBody(req);
+        const updates = validatePatchApplicationPayload(rawBody);
 
-        const hasStatus = body.status !== undefined;
-        const hasNotes = typeof body.notes === 'string';
-
-        if (!hasStatus && !hasNotes) {
-          sendJson(res, 400, { error: 'Debes enviar status o notes para actualizar.' });
+        const updated = db.updateApplicationById(appId, updates);
+        if (!updated) {
+          sendJson(res, 404, { error: 'Vacante no encontrada en SQLite.' });
           return;
-        }
-
-        if (hasStatus) {
-          if (!isApplicationStatus(body.status)) {
-            sendJson(res, 400, { error: 'Estado inválido.' });
-            return;
-          }
-          const reason = typeof body.reason === 'string' ? body.reason : undefined;
-          db.updateStatusById(appId, body.status, reason);
-        }
-
-        if (hasNotes) {
-          db.updateNotesById(appId, (body.notes as string).trim());
         }
 
         sendJson(res, 200, { ok: true });
@@ -821,9 +1044,9 @@ export async function startWebServer(deps: {
           sendJson(res, 400, { error: 'No hay ninguna tarea activa.' });
           return;
         }
-        const body = await readJsonBody<{ response?: unknown }>(req);
-        const responseText = typeof body.response === 'string' ? body.response : '';
-        const resolved = activeTask.bridge.resolvePendingPrompt(responseText);
+        const rawBody = await readJsonObjectBody(req);
+        const { response } = validatePromptResponsePayload(rawBody);
+        const resolved = activeTask.bridge.resolvePendingPrompt(response);
         if (!resolved) {
           sendJson(res, 400, { error: 'No hay ningún aviso pendiente por responder.' });
           return;
@@ -847,30 +1070,49 @@ export async function startWebServer(deps: {
 
       sendJson(res, 404, { error: `Ruta no encontrada: ${method} ${pathname}` });
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      sendJson(res, 500, { error: msg });
+      const closeHeaders = !req.complete ? { Connection: 'close' } : undefined;
+      if (!req.complete) {
+        req.resume();
+      }
+      if (error instanceof HttpError) {
+        sendJson(res, error.statusCode, { error: error.publicMessage }, closeHeaders);
+        return;
+      }
+      console.error('[WebServer Error]', error);
+      sendJson(res, 500, { error: 'Error interno del servidor.' }, closeHeaders);
     }
   });
 
+  server.requestTimeout = 30_000;
+  server.headersTimeout = 10_000;
+  server.keepAliveTimeout = 5_000;
+
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
-    server.listen(port, '127.0.0.1', () => {
+    server.listen(requestedPort, '127.0.0.1', () => {
       server.off('error', reject);
       resolve();
     });
   });
 
   const address = server.address();
-  const actualPort = typeof address === 'object' && address ? address.port : port;
+  actualPort = typeof address === 'object' && address ? address.port : requestedPort;
   const url = `http://127.0.0.1:${actualPort}`;
 
   return {
     server,
     url,
     close: async () => {
-      activeTask?.bridge.cancelPending('Servidor detenido.');
+      if (activeTask && activeTask.status === 'running') {
+        await activeTask.bridge.requestCancel();
+        activeTask.status = 'cancelled';
+        activeTask.finishedAt = new Date().toISOString();
+      } else {
+        activeTask?.bridge.cancelPending('Servidor detenido.');
+      }
       await new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));
+        server.closeIdleConnections();
       });
     },
   };

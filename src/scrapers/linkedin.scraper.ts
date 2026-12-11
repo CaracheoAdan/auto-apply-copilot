@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import type { Locator, Page } from 'playwright';
 import type { JobEvaluationResult } from '../services/ai.service.js';
 import {
@@ -65,7 +66,7 @@ export class LinkedInScraper extends BaseJobScraper {
 
       this.db.recordPlatformLogin(this.platform, this.getPlatformUserDataDir());
       this.interaction.log(
-        `[LinkedIn] Sesión persistida correctamente en: ${this.getPlatformUserDataDir()}`,
+        `[LinkedIn] Sesión persistida correctamente en: user-data/${this.platform}`,
       );
     } finally {
       await this.closeBrowserSafely(context);
@@ -73,7 +74,7 @@ export class LinkedInScraper extends BaseJobScraper {
   }
 
   /**
-   * Modo Vista Previa (Dry-Run): busca vacantes Easy Apply, las evalúa con Gemini 2.5 Flash
+   * Modo Vista Previa (Dry-Run): busca vacantes Easy Apply, las evalúa con Gemini AI
    * y las guarda como 'planeada' o 'descartada' sin abrir ni enviar postulaciones.
    */
   async previewJobs(
@@ -121,17 +122,30 @@ export class LinkedInScraper extends BaseJobScraper {
             }
 
             const searchUrl = this.buildSearchUrl(keyword, searchLocation, pageIndex * 25);
-            await page.goto(searchUrl, { waitUntil: 'domcontentloaded' });
-            await humanDelay(1800, 3200);
+            let cards: ListedJobCard[] = [];
+            try {
+              await page.goto(searchUrl, { waitUntil: 'domcontentloaded' });
+              await humanDelay(1800, 3200);
 
-            if (!(await this.isLoggedInUrl(page.url()))) {
-              this.interaction.error(
-                '[LinkedIn] La sesión expiró. Inicia sesión nuevamente en LinkedIn.',
+              if (!(await this.isLoggedInUrl(page.url()))) {
+                this.interaction.error(
+                  '[LinkedIn] La sesión expiró. Inicia sesión nuevamente en LinkedIn.',
+                );
+                return stats;
+              }
+
+              cards = await this.collectVisibleJobCards(page);
+            } catch (navError) {
+              if (this.interaction.isCancelled()) {
+                break;
+              }
+              stats.errors += 1;
+              const msg = navError instanceof Error ? navError.message : String(navError);
+              this.interaction.warn(
+                `[LinkedIn Preview] Error cargando búsqueda "${keyword}" (${searchLocation}): ${msg}`,
               );
-              return stats;
+              break;
             }
-
-            const cards = await this.collectVisibleJobCards(page);
             if (cards.length === 0) {
               break;
             }
@@ -225,9 +239,18 @@ export class LinkedInScraper extends BaseJobScraper {
     jobUrl: string,
     existingRecord?: ExistingJobMeta,
   ): Promise<'lista_para_validar' | 'enviada' | 'descartada' | 'error'> {
-    const jobIdMatch = jobUrl.match(/\/jobs\/view\/(\d+)/);
+    let safeJobUrl: string;
+    try {
+      safeJobUrl = this.assertSafeUrl(jobUrl);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.interaction.error(`[LinkedIn] URL rechazada: ${msg}`);
+      return 'error';
+    }
+
+    const jobIdMatch = safeJobUrl.match(/\/jobs\/view\/(\d+)/);
     const jobId = existingRecord?.jobId ?? jobIdMatch?.[1] ?? `ln-${Date.now()}`;
-    const card: ListedJobCard = { jobId, url: jobUrl };
+    const card: ListedJobCard = { jobId, url: safeJobUrl };
 
     const { context, page } = await this.launchPersistentBrowser(false);
     try {
@@ -236,7 +259,7 @@ export class LinkedInScraper extends BaseJobScraper {
         return 'error';
       }
 
-      await page.goto(jobUrl, { waitUntil: 'domcontentloaded' });
+      await page.goto(safeJobUrl, { waitUntil: 'domcontentloaded' });
       await humanDelay(1800, 3000);
 
       const job = await this.extractJobDetails(page, card);
@@ -301,7 +324,7 @@ export class LinkedInScraper extends BaseJobScraper {
   }
 
   /**
-   * Modo Postulación completo: busca vacantes con Easy Apply, evalúa con Gemini 2.5 Flash,
+   * Modo Postulación completo: busca vacantes con Easy Apply, evalúa con Gemini AI,
    * llena el modal y se detiene antes del botón "Enviar solicitud".
    */
   async runApplyMode(): Promise<ScraperRunStats> {
@@ -346,18 +369,31 @@ export class LinkedInScraper extends BaseJobScraper {
             const startOffset = pageIndex * 25;
             const searchUrl = this.buildSearchUrl(keyword, searchLocation, startOffset);
 
-            await page.goto(searchUrl, { waitUntil: 'domcontentloaded' });
-            await humanDelay(2000, 3800);
+            let cards: ListedJobCard[] = [];
+            try {
+              await page.goto(searchUrl, { waitUntil: 'domcontentloaded' });
+              await humanDelay(2000, 3800);
 
-            const stillLoggedIn = await this.isLoggedInUrl(page.url());
-            if (!stillLoggedIn) {
-              this.interaction.error(
-                '\n[LinkedIn] La sesión expiró durante la búsqueda. Ejecuta login manual en LinkedIn.',
+              const stillLoggedIn = await this.isLoggedInUrl(page.url());
+              if (!stillLoggedIn) {
+                this.interaction.error(
+                  '\n[LinkedIn] La sesión expiró durante la búsqueda. Ejecuta login manual en LinkedIn.',
+                );
+                return stats;
+              }
+
+              cards = await this.collectVisibleJobCards(page);
+            } catch (navError) {
+              if (this.interaction.isCancelled()) {
+                break;
+              }
+              stats.skippedOrErrors += 1;
+              const msg = navError instanceof Error ? navError.message : String(navError);
+              this.interaction.warn(
+                `[LinkedIn] Error cargando página ${pageIndex + 1} de "${keyword}" (${searchLocation}): ${msg}`,
               );
-              return stats;
+              break;
             }
-
-            const cards = await this.collectVisibleJobCards(page);
             if (cards.length === 0) {
               this.interaction.log(
                 `[LinkedIn] No se encontraron más vacantes en la página ${pageIndex + 1}.`,
@@ -767,21 +803,6 @@ export class LinkedInScraper extends BaseJobScraper {
     };
   }
 
-  private async firstText(page: Page, selectors: string[]): Promise<string> {
-    for (const selector of selectors) {
-      const loc = page.locator(selector).first();
-      const visible = await loc.isVisible().catch(() => false);
-      if (!visible) {
-        continue;
-      }
-      const text = (await loc.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
-      if (text.length > 0) {
-        return text;
-      }
-    }
-    return '';
-  }
-
   private async findEasyApplyButton(page: Page): Promise<Locator | null> {
     const candidates = [
       'button.jobs-apply-button:has-text("Solicitud sencilla")',
@@ -999,17 +1020,7 @@ export class LinkedInScraper extends BaseJobScraper {
     });
 
     await page.bringToFront().catch(() => {});
-    await submitButton.scrollIntoViewIfNeeded().catch(() => {});
-
-    await submitButton
-      .evaluate((el) => {
-        if (el instanceof HTMLElement) {
-          el.style.outline = '4px solid #ff3b30';
-          el.style.outlineOffset = '3px';
-          el.style.boxShadow = '0 0 16px rgba(255, 59, 48, 0.85)';
-        }
-      })
-      .catch(() => {});
+    await this.highlightSafetyBrakeButton(submitButton);
 
     this.interaction.log('\n==============================================================');
     this.interaction.log(' FRENO DE SEGURIDAD ACTIVADO (HUMAN-IN-THE-LOOP - LINKEDIN)');
@@ -1068,15 +1079,16 @@ export class LinkedInScraper extends BaseJobScraper {
       return false;
     }
 
+    const cvFileName = path.basename(this.profile.cvPath);
     if (!fs.existsSync(this.profile.cvPath)) {
-      this.interaction.warn(`[CV] No se encontró ${this.profile.cvPath} para adjuntar.`);
+      this.interaction.warn(`[CV] No se encontró ${cvFileName} para adjuntar.`);
       return false;
     }
 
     try {
       await fileInput.setInputFiles(this.profile.cvPath);
       await shortHumanDelay(800, 1500);
-      this.interaction.log(`  [CV] Currículum cargado automáticamente desde: ${this.profile.cvPath}`);
+      this.interaction.log(`  [CV] Currículum cargado automáticamente desde: ${cvFileName}`);
       return true;
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
@@ -1291,19 +1303,18 @@ export class LinkedInScraper extends BaseJobScraper {
   }
 
   private async findFieldLabel(modal: Locator, field: Locator): Promise<string> {
-    const id = await field.getAttribute('id').catch(() => null);
-    if (id) {
-      const labelEl = modal.locator(`label[for="${CSS.escape(id)}"]`).first();
-      if ((await labelEl.count()) > 0) {
-        const text = (await labelEl.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
-        if (text) {
-          return text;
-        }
-      }
-    }
-
-    const parentLabel = await field
+    const domLabel = await field
       .evaluate((el) => {
+        const id = el.getAttribute('id');
+        if (id) {
+          const modalRoot =
+            el.closest('.jobs-easy-apply-modal, div[role="dialog"]') ?? document;
+          const byFor = modalRoot.querySelector(`label[for="${CSS.escape(id)}"]`);
+          const text = byFor?.textContent?.replace(/\s+/g, ' ').trim();
+          if (text) {
+            return text;
+          }
+        }
         const container = el.closest('.fb-dash-form-element, .artdeco-text-input--container, div');
         if (!container) {
           return '';
@@ -1313,8 +1324,8 @@ export class LinkedInScraper extends BaseJobScraper {
       })
       .catch(() => '');
 
-    if (parentLabel) {
-      return parentLabel;
+    if (domLabel) {
+      return domLabel;
     }
 
     const ariaLabel = ((await field.getAttribute('aria-label').catch(() => '')) ?? '').trim();

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import type { Locator, Page } from 'playwright';
 import type { JobEvaluationResult } from '../services/ai.service.js';
 import {
@@ -53,7 +54,7 @@ export class IndeedScraper extends BaseJobScraper {
 
       this.db.recordPlatformLogin(this.platform, this.getPlatformUserDataDir());
       this.interaction.log(
-        `[Indeed] Sesión persistida correctamente en: ${this.getPlatformUserDataDir()}`,
+        `[Indeed] Sesión persistida correctamente en: user-data/${this.platform}`,
       );
     } finally {
       await this.closeBrowserSafely(context);
@@ -100,16 +101,29 @@ export class IndeedScraper extends BaseJobScraper {
             }
 
             const searchUrl = this.buildSearchUrl(query, searchLocation, pageIdx * 10);
-            await page.goto(searchUrl, { waitUntil: 'domcontentloaded' });
-            await humanDelay(1800, 3200);
+            let cards: IndeedCard[] = [];
+            try {
+              await page.goto(searchUrl, { waitUntil: 'domcontentloaded' });
+              await humanDelay(1800, 3200);
 
-            const canProceed = await this.waitIfHumanVerificationRequired(page);
-            if (!canProceed) {
-              return stats;
+              const canProceed = await this.waitIfHumanVerificationRequired(page);
+              if (!canProceed) {
+                return stats;
+              }
+
+              await humanScroll(page, undefined, 700);
+              cards = await this.collectCards(page);
+            } catch (navError) {
+              if (this.interaction.isCancelled()) {
+                break;
+              }
+              stats.errors += 1;
+              const msg = navError instanceof Error ? navError.message : String(navError);
+              this.interaction.warn(
+                `[Indeed Preview] Error cargando búsqueda "${query}" (${searchLocation}): ${msg}`,
+              );
+              break;
             }
-
-            await humanScroll(page, undefined, 700);
-            const cards = await this.collectCards(page);
             if (cards.length === 0) {
               break;
             }
@@ -186,15 +200,24 @@ export class IndeedScraper extends BaseJobScraper {
     jobUrl: string,
     existingRecord?: ExistingJobMeta,
   ): Promise<'lista_para_validar' | 'enviada' | 'descartada' | 'error'> {
-    const jkMatch = jobUrl.match(/[?&]jk=([a-zA-Z0-9_-]+)/);
+    let safeJobUrl: string;
+    try {
+      safeJobUrl = this.assertSafeUrl(jobUrl);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.interaction.error(`[Indeed] URL rechazada: ${msg}`);
+      return 'error';
+    }
+
+    const jkMatch = safeJobUrl.match(/[?&]jk=([a-zA-Z0-9_-]+)/);
     const jobId =
       existingRecord?.jobId ??
       jkMatch?.[1] ??
-      crypto.createHash('sha1').update(jobUrl).digest('hex').slice(0, 12);
+      crypto.createHash('sha1').update(safeJobUrl).digest('hex').slice(0, 12);
 
     const { context, page } = await this.launchPersistentBrowser(false);
     try {
-      await page.goto(jobUrl, { waitUntil: 'domcontentloaded' });
+      await page.goto(safeJobUrl, { waitUntil: 'domcontentloaded' });
       await humanDelay(1800, 3000);
 
       const canProceed = await this.waitIfHumanVerificationRequired(page);
@@ -202,7 +225,7 @@ export class IndeedScraper extends BaseJobScraper {
         return 'error';
       }
 
-      const job = await this.extractJobDetails(page, { jobId, url: jobUrl });
+      const job = await this.extractJobDetails(page, { jobId, url: safeJobUrl });
       if (existingRecord?.title && job.title.startsWith('Vacante ')) {
         job.title = existingRecord.title;
       }
@@ -280,16 +303,29 @@ export class IndeedScraper extends BaseJobScraper {
             }
 
             const searchUrl = this.buildSearchUrl(query, searchLocation, pageIdx * 10);
-            await page.goto(searchUrl, { waitUntil: 'domcontentloaded' });
-            await humanDelay(1800, 3200);
+            let cards: IndeedCard[] = [];
+            try {
+              await page.goto(searchUrl, { waitUntil: 'domcontentloaded' });
+              await humanDelay(1800, 3200);
 
-            const canProceed = await this.waitIfHumanVerificationRequired(page);
-            if (!canProceed) {
-              return stats;
+              const canProceed = await this.waitIfHumanVerificationRequired(page);
+              if (!canProceed) {
+                return stats;
+              }
+
+              await humanScroll(page, undefined, 700);
+              cards = await this.collectCards(page);
+            } catch (navError) {
+              if (this.interaction.isCancelled()) {
+                break;
+              }
+              stats.skippedOrErrors += 1;
+              const msg = navError instanceof Error ? navError.message : String(navError);
+              this.interaction.warn(
+                `[Indeed] Error cargando búsqueda "${query}" (${searchLocation}): ${msg}`,
+              );
+              break;
             }
-
-            await humanScroll(page, undefined, 700);
-            const cards = await this.collectCards(page);
             if (cards.length === 0) {
               break;
             }
@@ -486,20 +522,6 @@ export class IndeedScraper extends BaseJobScraper {
     };
   }
 
-  private async firstText(page: Page, selectors: string[]): Promise<string> {
-    for (const sel of selectors) {
-      const loc = page.locator(sel).first();
-      if (!(await loc.isVisible().catch(() => false))) {
-        continue;
-      }
-      const text = (await loc.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
-      if (text) {
-        return text;
-      }
-    }
-    return '';
-  }
-
   private async runIndeedApplyOnCurrentPage(
     page: Page,
     job: ScrapedJob,
@@ -647,7 +669,7 @@ export class IndeedScraper extends BaseJobScraper {
     try {
       await fileInput.setInputFiles(this.profile.cvPath);
       await shortHumanDelay(900, 1500);
-      this.interaction.log(`  [Indeed CV] CV adjuntado desde: ${this.profile.cvPath}`);
+      this.interaction.log(`  [Indeed CV] CV adjuntado desde: ${path.basename(this.profile.cvPath)}`);
       return true;
     } catch {
       return false;
@@ -660,6 +682,9 @@ export class IndeedScraper extends BaseJobScraper {
     );
     const count = await textInputs.count();
     for (let i = 0; i < count; i++) {
+      if (this.interaction.isCancelled()) {
+        return;
+      }
       const input = textInputs.nth(i);
       if (
         !(await input.isVisible().catch(() => false)) ||
@@ -693,6 +718,9 @@ export class IndeedScraper extends BaseJobScraper {
     const selects = page.locator('select');
     const selectCount = await selects.count();
     for (let i = 0; i < selectCount; i++) {
+      if (this.interaction.isCancelled()) {
+        return;
+      }
       const sel = selects.nth(i);
       if (!(await sel.isVisible().catch(() => false))) {
         continue;
@@ -784,16 +812,7 @@ export class IndeedScraper extends BaseJobScraper {
     });
 
     await page.bringToFront().catch(() => {});
-    await submitButton.scrollIntoViewIfNeeded().catch(() => {});
-    await submitButton
-      .evaluate((el) => {
-        if (el instanceof HTMLElement) {
-          el.style.outline = '4px solid #ff3b30';
-          el.style.outlineOffset = '3px';
-          el.style.boxShadow = '0 0 16px rgba(255, 59, 48, 0.85)';
-        }
-      })
-      .catch(() => {});
+    await this.highlightSafetyBrakeButton(submitButton);
 
     this.interaction.log('\n==============================================================');
     this.interaction.log(' FRENO DE SEGURIDAD ACTIVADO (HUMAN-IN-THE-LOOP - INDEED)');

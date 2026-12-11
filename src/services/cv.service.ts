@@ -27,23 +27,17 @@ export interface CvLoadResult {
  */
 export class CvService {
   /**
-   * Lee y extrae el texto de un archivo PDF local.
+   * Valida y extrae texto limpio desde un Buffer PDF en memoria antes de persistir en disco.
    */
-  async loadCv(cvPath: string): Promise<CvLoadResult> {
-    const resolvedPath = path.resolve(cvPath);
-
-    if (!fs.existsSync(resolvedPath)) {
-      throw new CvNotFoundError(resolvedPath);
+  async parseBuffer(
+    pdfBuffer: Buffer,
+    sourceLabel = 'cv.pdf',
+  ): Promise<{ text: string; charCount: number }> {
+    if (pdfBuffer.length < 5 || !pdfBuffer.subarray(0, 5).equals(Buffer.from('%PDF-'))) {
+      throw new Error('El archivo no parece ser un PDF válido (encabezado %PDF- ausente).');
     }
 
-    const stat = fs.statSync(resolvedPath);
-    if (!stat.isFile()) {
-      throw new CvNotFoundError(resolvedPath);
-    }
-
-    const pdfBuffer = await fs.promises.readFile(resolvedPath);
     const parser = new PDFParse({ data: pdfBuffer });
-
     let rawText = '';
     try {
       const result = await parser.getText();
@@ -57,14 +51,40 @@ export class CvService {
     const cleanedText = this.cleanExtractedText(rawText);
     if (cleanedText.length === 0) {
       throw new Error(
-        `El archivo ${resolvedPath} se leyó correctamente, pero no contiene texto extraíble (podría ser un PDF escaneado como imagen). Exporta tu CV con texto seleccionable.`,
+        `El archivo ${sourceLabel} se leyó correctamente, pero no contiene texto extraíble (podría ser un PDF escaneado como imagen). Exporta tu CV con texto seleccionable.`,
       );
     }
 
     return {
-      filePath: resolvedPath,
       text: cleanedText,
       charCount: cleanedText.length,
+    };
+  }
+
+  /**
+   * Lee y extrae el texto de un archivo PDF local.
+   */
+  async loadCv(cvPath: string): Promise<CvLoadResult> {
+    const resolvedPath = path.resolve(cvPath);
+
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.stat(resolvedPath);
+    } catch {
+      throw new CvNotFoundError(resolvedPath);
+    }
+
+    if (!stat.isFile()) {
+      throw new CvNotFoundError(resolvedPath);
+    }
+
+    const pdfBuffer = await fs.promises.readFile(resolvedPath);
+    const parsed = await this.parseBuffer(pdfBuffer, resolvedPath);
+
+    return {
+      filePath: resolvedPath,
+      text: parsed.text,
+      charCount: parsed.charCount,
     };
   }
 

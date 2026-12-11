@@ -1,12 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { chromium, type BrowserContext, type Page } from 'playwright';
+import { chromium, type BrowserContext, type Locator, type Page } from 'playwright';
 import type { BotRuntimeConfig, CandidateProfile } from '../config/profile.js';
 import type { AiService } from '../services/ai.service.js';
 import type { DbService } from '../services/db.service.js';
+import type { JobPlatform } from '../types/contracts.js';
 import type { InteractionBridge } from '../utils/interaction.js';
+import { assertSafePlatformUrl } from '../validation/schemas.js';
 
-export type JobPlatform = 'linkedin' | 'indeed' | 'computrabajo';
+export type { JobPlatform };
 
 export interface ScrapedJob {
   platform: JobPlatform;
@@ -89,6 +91,46 @@ export abstract class BaseJobScraper {
    */
   getPlatformUserDataDir(): string {
     return path.join(this.config.userDataDir, this.platform);
+  }
+
+  /**
+   * Valida que la URL pertenezca al dominio oficial HTTPS de la plataforma antes de navegar.
+   */
+  protected assertSafeUrl(rawUrl: string): string {
+    return assertSafePlatformUrl(this.platform, rawUrl);
+  }
+
+  /**
+   * Extrae el primer texto visible no vacío probando selectores en orden de prioridad.
+   */
+  protected async firstText(page: Page, selectors: string[]): Promise<string> {
+    for (const sel of selectors) {
+      const loc = page.locator(sel).first();
+      if (!(await loc.isVisible().catch(() => false))) {
+        continue;
+      }
+      const text = (await loc.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+      if (text.length > 0) {
+        return text;
+      }
+    }
+    return '';
+  }
+
+  /**
+   * Resalta visualmente en rojo el botón final de envío para el freno Human-in-the-loop.
+   */
+  protected async highlightSafetyBrakeButton(submitButton: Locator): Promise<void> {
+    await submitButton.scrollIntoViewIfNeeded().catch(() => {});
+    await submitButton
+      .evaluate((el) => {
+        if (el instanceof HTMLElement) {
+          el.style.outline = '4px solid #ff3b30';
+          el.style.outlineOffset = '3px';
+          el.style.boxShadow = '0 0 16px rgba(255, 59, 48, 0.85)';
+        }
+      })
+      .catch(() => {});
   }
 
   /**

@@ -7,7 +7,14 @@ let searchQuery = '';
 let lastPromptId = null;
 let consoleCollapsed = false;
 let lastLocationsKey = '';
+let lastStateEtag = null;
+let isFetchingState = false;
+let isMutatingModal = false;
+let consecutiveFetchErrors = 0;
 const expandedJobIds = new Set();
+
+const CSRF_TOKEN =
+  document.querySelector('meta[name="copilot-csrf"]')?.getAttribute('content') || '';
 
 let draftSettings = {
   queries: [],
@@ -43,7 +50,68 @@ function escapeHtml(str) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function sanitizeExternalUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    return null;
+  }
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+async function apiFetch(url, options = {}) {
+  const { timeoutMs = 15000, headers: customHeaders = {}, ...rest } = options;
+  const method = String(rest.method || 'GET').toUpperCase();
+  const headers = { ...customHeaders };
+
+  if (method !== 'GET' && method !== 'HEAD' && CSRF_TOKEN) {
+    headers['X-Copilot-Token'] = CSRF_TOKEN;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const res = await fetch(url, {
+      ...rest,
+      method,
+      headers,
+      signal: controller.signal,
+    });
+    const text = await res.text();
+    let data = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = { error: text };
+      }
+    }
+    return { ok: res.ok, status: res.status, data };
+  } catch (error) {
+    const isAbort = error && error.name === 'AbortError';
+    return {
+      ok: false,
+      status: 0,
+      data: {
+        error: isAbort
+          ? 'La petición agotó el tiempo de espera.'
+          : 'No se pudo conectar con el servidor local.',
+      },
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function companyInitials(company) {
@@ -61,6 +129,26 @@ function cleanLocationLabel(location) {
   if (!raw) return 'Sin ubicación';
   const primary = raw.split('·')[0].trim();
   return primary || raw;
+}
+
+function formatDisplayDate(raw) {
+  if (!raw) return '';
+  const text = String(raw).trim();
+  if (!text) return '';
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(text)
+    ? text.replace(' ', 'T')
+    : text;
+  const parsed = new Date(normalized);
+  if (Number.isNaN(parsed.getTime())) {
+    return text;
+  }
+  return parsed.toLocaleString('es-MX', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
 }
 
 function renderScoreRing(score) {
@@ -105,18 +193,51 @@ function renderSkeletons() {
     .join('');
 }
 
-async function fetchState() {
+async function fetchState(force = false) {
+  if (isFetchingState) {
+    return;
+  }
   if (!hasLoadedOnce) {
     renderSkeletons();
   }
+
+  isFetchingState = true;
   try {
-    const res = await fetch('/api/state');
-    if (!res.ok) return;
+    const headers = {};
+    if (!force && lastStateEtag) {
+      headers['If-None-Match'] = lastStateEtag;
+    }
+
+    const res = await fetch('/api/state', { headers });
+    const wasDisconnected = consecutiveFetchErrors >= 2;
+    consecutiveFetchErrors = 0;
+    if (res.status === 304) {
+      if (wasDisconnected) {
+        render();
+      }
+      return;
+    }
+    if (!res.ok) {
+      return;
+    }
+    const nextEtag = res.headers.get('ETag');
+    if (nextEtag) {
+      lastStateEtag = nextEtag;
+    }
     currentState = await res.json();
     hasLoadedOnce = true;
     render();
   } catch {
-    // Reintentar en el siguiente ciclo de polling.
+    consecutiveFetchErrors += 1;
+    if (consecutiveFetchErrors >= 2) {
+      const taskBadge = document.getElementById('taskBadge');
+      if (taskBadge) {
+        taskBadge.className = 'pill-badge err';
+        taskBadge.innerHTML = '<span class="pulse-dot"></span><span>Servidor desconectado</span>';
+      }
+    }
+  } finally {
+    isFetchingState = false;
   }
 }
 
@@ -178,7 +299,18 @@ function renderJobsCards(filtered, isRunning) {
       const cleanLoc = cleanLocationLabel(job.location);
       const isExpanded = expandedJobIds.has(job.id);
       const appliedStamp = job.applied_at
-        ? `<span class="applied-stamp tabular">· Postulado ${escapeHtml(job.applied_at)}</span>`
+        ? `<span class="applied-stamp tabular">· Postulado ${escapeHtml(formatDisplayDate(job.applied_at))}</span>`
+        : '';
+      const safeUrl = sanitizeExternalUrl(job.url);
+      const jobLinkHtml = safeUrl
+        ? `<a class="job-link" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">
+            Oferta
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+              <polyline points="15 3 21 3 21 9" />
+              <line x1="10" y1="14" x2="21" y2="3" />
+            </svg>
+          </a>`
         : '';
 
       return `
@@ -242,39 +374,32 @@ function renderJobsCards(filtered, isRunning) {
                   ${job.description_snippet ? `<div class="job-snippet">${escapeHtml(job.description_snippet)}...</div>` : '<div class="job-snippet">Sin extracto de descripción guardado.</div>'}
                   <div class="notes-row">
                     <input
-                      id="noteInput-${job.id}"
+                      id="noteInput-${Number(job.id)}"
                       class="input"
                       type="text"
                       value="${escapeHtml(job.notes || '')}"
                       placeholder="Nota personal (entrevista, contacto RH, sueldo)..."
                     />
-                    <button class="btn btn-secondary btn-sm" type="button" onclick="saveJobNotes(${job.id})">Guardar nota</button>
+                    <button class="btn btn-secondary btn-sm" type="button" data-job-action="save-note" data-job-id="${Number(job.id)}">Guardar nota</button>
                   </div>
                 </div>`
               : ''
           }
 
           <div class="job-actions">
-            <button class="btn btn-primary btn-sm" type="button" ${isRunning ? 'disabled' : ''} onclick="applySingleJob(${job.id})">
+            <button class="btn btn-primary btn-sm" type="button" ${isRunning ? 'disabled' : ''} data-job-action="apply" data-job-id="${Number(job.id)}">
               Postular
             </button>
-            <button class="btn btn-success btn-sm" type="button" onclick="updateJobStatus(${job.id}, 'enviada')">
+            <button class="btn btn-success btn-sm" type="button" data-job-action="status" data-job-id="${Number(job.id)}" data-next-status="enviada">
               Enviada
             </button>
-            <button class="btn btn-danger btn-sm" type="button" onclick="updateJobStatus(${job.id}, 'descartada')">
+            <button class="btn btn-danger btn-sm" type="button" data-job-action="status" data-job-id="${Number(job.id)}" data-next-status="descartada">
               Descartar
             </button>
-            <button class="btn btn-ghost btn-sm" type="button" onclick="toggleJobDetails(${job.id})">
+            <button class="btn btn-ghost btn-sm" type="button" data-job-action="details" data-job-id="${Number(job.id)}">
               ${isExpanded ? 'Ocultar' : 'Detalles / Nota'}
             </button>
-            <a class="job-link" href="${escapeHtml(job.url)}" target="_blank" rel="noopener noreferrer">
-              Oferta
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
-                <polyline points="15 3 21 3 21 9" />
-                <line x1="10" y1="14" x2="21" y2="3" />
-              </svg>
-            </a>
+            ${jobLinkHtml}
           </div>
         </article>
       `;
@@ -312,6 +437,10 @@ function renderJobsTable(filtered, isRunning) {
                       ? 'warn'
                       : 'err';
               const cleanLoc = cleanLocationLabel(job.location);
+              const safeUrl = sanitizeExternalUrl(job.url);
+              const linkHtml = safeUrl
+                ? `<a class="job-link" style="margin-left: 0;" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">↗</a>`
+                : '';
               return `
                 <tr>
                   <td>
@@ -328,26 +457,26 @@ function renderJobsTable(filtered, isRunning) {
                   <td class="tabular" style="font-weight: 600; color: var(--text-primary);">${Number(job.score || 0)}/100</td>
                   <td>
                     <span class="pill-badge ${statusClass}">${escapeHtml(job.status.replace(/_/g, ' ').toUpperCase())}</span>
-                    ${job.applied_at ? `<div class="tabular" style="font-size: 0.72rem; color: #6ee7b7; margin-top: 3px;">${escapeHtml(job.applied_at)}</div>` : ''}
+                    ${job.applied_at ? `<div class="tabular" style="font-size: 0.72rem; color: #6ee7b7; margin-top: 3px;">${escapeHtml(formatDisplayDate(job.applied_at))}</div>` : ''}
                   </td>
                   <td style="max-width: 220px;">
                     <div style="display: flex; gap: 4px; align-items: center;">
                       <input
-                        id="noteInput-${job.id}"
+                        id="noteInput-${Number(job.id)}"
                         class="input"
                         style="height: 28px; font-size: 0.76rem; min-width: 120px;"
                         type="text"
                         value="${escapeHtml(job.notes || '')}"
                         placeholder="Agregar nota..."
                       />
-                      <button class="btn btn-secondary btn-sm" style="height: 28px; padding: 0 8px;" type="button" onclick="saveJobNotes(${job.id})">OK</button>
+                      <button class="btn btn-secondary btn-sm" style="height: 28px; padding: 0 8px;" type="button" data-job-action="save-note" data-job-id="${Number(job.id)}">OK</button>
                     </div>
                   </td>
                   <td>
                     <div style="display: flex; gap: 6px; align-items: center; white-space: nowrap;">
-                      <button class="btn btn-primary btn-sm" type="button" ${isRunning ? 'disabled' : ''} onclick="applySingleJob(${job.id})">Postular</button>
-                      <button class="btn btn-success btn-sm" type="button" onclick="updateJobStatus(${job.id}, 'enviada')">Enviada</button>
-                      <a class="job-link" style="margin-left: 0;" href="${escapeHtml(job.url)}" target="_blank" rel="noopener noreferrer">↗</a>
+                      <button class="btn btn-primary btn-sm" type="button" ${isRunning ? 'disabled' : ''} data-job-action="apply" data-job-id="${Number(job.id)}">Postular</button>
+                      <button class="btn btn-success btn-sm" type="button" data-job-action="status" data-job-id="${Number(job.id)}" data-next-status="enviada">Enviada</button>
+                      ${linkHtml}
                     </div>
                   </td>
                 </tr>
@@ -402,10 +531,11 @@ function render() {
 
   document.getElementById('btnPreview').disabled = isRunning;
   document.getElementById('btnApplyPlanned').disabled = isRunning;
+  const btnOpenClear = document.getElementById('btnOpenClearModal');
+  if (btnOpenClear) btnOpenClear.disabled = isRunning;
   document.getElementById('btnStopTaskTop').style.display = isRunning ? 'inline-flex' : 'none';
   document.getElementById('btnStopTaskCmd').style.display = isRunning ? 'inline-flex' : 'none';
 
-  // KPI Strip & Tab counts
   document.getElementById('kpiPlanned').textContent = String(totals.planeadas ?? 0);
   document.getElementById('kpiValidate').textContent = String(totals.listasParaValidar ?? 0);
   document.getElementById('kpiSent').textContent = String(totals.enviadas ?? 0);
@@ -416,7 +546,6 @@ function render() {
   document.getElementById('countEnviada').textContent = String(totals.enviadas ?? 0);
   document.getElementById('countDescartada').textContent = String(totals.descartadas ?? 0);
 
-  // Error Banner
   const errorBanner = document.getElementById('errorBanner');
   if (activeTask && activeTask.status === 'error' && activeTask.error) {
     errorBanner.classList.add('visible');
@@ -426,7 +555,6 @@ function render() {
     errorBanner.classList.remove('visible');
   }
 
-  // Prompt Banner
   const promptBanner = document.getElementById('promptBanner');
   const pending = activeTask && activeTask.pendingPrompt ? activeTask.pendingPrompt : null;
   if (pending) {
@@ -450,7 +578,7 @@ function render() {
                 : c.style === 'secondary'
                   ? 'btn-secondary'
                   : 'btn-primary';
-          return `<button type="button" class="btn ${btnStyle}" onclick='sendPromptResponse(${JSON.stringify(c.value)})'>${escapeHtml(c.label)}</button>`;
+          return `<button type="button" class="btn ${btnStyle}" data-prompt-value="${escapeHtml(c.value)}">${escapeHtml(c.label)}</button>`;
         })
         .join('');
     }
@@ -459,7 +587,6 @@ function render() {
     promptBanner.classList.remove('visible');
   }
 
-  // CV Status & Modal Text
   const cvBadge = document.getElementById('cvStatusBadge');
   const btnOpenModal = document.getElementById('btnOpenCvModal');
   if (cv.exists && !cv.error) {
@@ -476,9 +603,8 @@ function render() {
     cvBadge.className = 'pill-badge err';
     btnOpenModal.style.display = 'none';
   }
-  document.getElementById('cvPathInfo').textContent = cv.filePath;
+  document.getElementById('cvPathInfo').textContent = cv.fileName ? `Archivo activo: ${cv.fileName}` : 'cv.pdf';
 
-  // Sesiones
   const sessionMap = new Map(sessions.map((s) => [s.platform, s]));
   document.getElementById('sessionsGrid').innerHTML = ['linkedin', 'indeed', 'computrabajo']
     .map((plat) => {
@@ -499,7 +625,7 @@ function render() {
             <span class="pill-badge ${sess ? 'ok' : 'warn'}">${sess ? 'Sesión activa' : 'Sin login'}</span>
           </div>
           <div style="font-size: 0.78rem; color: var(--text-tertiary);" class="tabular">
-            ${sess ? `Último acceso: ${escapeHtml(sess.last_login_at)}` : 'Inicia sesión manual para conservar cookies.'}
+            ${sess ? `Último acceso: ${escapeHtml(formatDisplayDate(sess.last_login_at))}` : 'Inicia sesión manual para conservar cookies.'}
           </div>
           <div class="session-stats tabular">
             <div class="session-stat-item">
@@ -515,7 +641,7 @@ function render() {
               <span class="session-stat-lbl">Enviadas</span>
             </div>
           </div>
-          <button class="btn btn-secondary btn-sm" type="button" ${isRunning ? 'disabled' : ''} onclick="startLogin('${plat}')">
+          <button class="btn btn-secondary btn-sm" type="button" ${isRunning ? 'disabled' : ''} data-login-platform="${escapeHtml(plat)}">
             Iniciar sesión manual
           </button>
         </article>
@@ -523,11 +649,9 @@ function render() {
     })
     .join('');
 
-  // Resumen
   document.getElementById('totalsSummary').textContent =
     `${totals.total} vacantes registradas · ${totals.planeadas} planeadas · ${totals.enviadas} enviadas`;
 
-  // No re-renderizar tarjetas/tabla mientras el usuario escribe en notas
   const jobsList = document.getElementById('jobsList');
   if (jobsList && document.activeElement && jobsList.contains(document.activeElement)) {
     updateLiveLogsOnly(activeTask);
@@ -611,11 +735,6 @@ function toggleJobDetails(id) {
   render();
 }
 
-function onSearchInput(val) {
-  searchQuery = val || '';
-  render();
-}
-
 function onFilePicked(input) {
   const lbl = document.getElementById('cvFileChosenLabel');
   if (input.files && input.files[0]) {
@@ -627,18 +746,18 @@ function onFilePicked(input) {
 
 async function uploadCvFile(file) {
   if (!file) return;
-  const res = await fetch('/api/cv', {
+  const { ok, data } = await apiFetch('/api/cv', {
     method: 'POST',
     headers: { 'Content-Type': 'application/pdf' },
     body: file,
+    timeoutMs: 30000,
   });
-  const data = await res.json();
-  if (!res.ok) {
-    showToast(data.error || 'Error subiendo CV', 'err');
+  if (!ok) {
+    showToast(data?.error || 'Error subiendo CV', 'err');
     return;
   }
   showToast(`CV cargado correctamente (${data.charCount} caracteres).`, 'ok');
-  await fetchState();
+  await fetchState(true);
 }
 
 function uploadSelectedCv() {
@@ -651,18 +770,17 @@ function uploadSelectedCv() {
 }
 
 async function startLogin(platform) {
-  const res = await fetch('/api/login', {
+  const { ok, data } = await apiFetch('/api/login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ platform }),
   });
-  const data = await res.json();
-  if (!res.ok) {
-    showToast(data.error || 'No se pudo iniciar login', 'err');
+  if (!ok) {
+    showToast(data?.error || 'No se pudo iniciar login', 'err');
     return;
   }
   showToast(`Abriendo navegador para login en ${PLATFORM_LABELS[platform]}...`);
-  await fetchState();
+  await fetchState(true);
 }
 
 async function startPreview() {
@@ -674,84 +792,82 @@ async function startPreview() {
   ).map((el) => el.value);
   const maxPerPlatform = Number(document.getElementById('maxPerPlatform').value) || 5;
 
-  const res = await fetch('/api/preview', {
+  const { ok, data } = await apiFetch('/api/preview', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ platforms, locations, maxPerPlatform }),
   });
-  const data = await res.json();
-  if (!res.ok) {
-    showToast(data.error || 'No se pudo iniciar la vista previa', 'err');
+  if (!ok) {
+    showToast(data?.error || 'No se pudo iniciar la vista previa', 'err');
     return;
   }
   showToast('Vista previa iniciada. Los resultados aparecerán en tiempo real.', 'ok');
-  await fetchState();
+  await fetchState(true);
 }
 
 async function stopActiveTask() {
-  const res = await fetch('/api/task/stop', { method: 'POST' });
-  const data = await res.json();
-  if (!res.ok) {
-    showToast(data.error || 'No hay una tarea activa para detener', 'err');
+  const { ok, data } = await apiFetch('/api/task/stop', { method: 'POST' });
+  if (!ok) {
+    showToast(data?.error || 'No hay una tarea activa para detener', 'err');
     return;
   }
   showToast('Búsqueda detenida inmediatamente.', 'ok');
-  await fetchState();
+  await fetchState(true);
 }
 
 async function applySingleJob(id) {
-  const res = await fetch(`/api/apply/${id}`, { method: 'POST' });
-  const data = await res.json();
-  if (!res.ok) {
-    showToast(data.error || 'No se pudo abrir la postulación', 'err');
+  const { ok, data } = await apiFetch(`/api/apply/${id}`, { method: 'POST' });
+  if (!ok) {
+    showToast(data?.error || 'No se pudo abrir la postulación', 'err');
     return;
   }
   showToast('Abriendo vacante con freno Human-in-the-loop...');
-  await fetchState();
+  await fetchState(true);
 }
 
 async function applyAllPlanned() {
-  const res = await fetch('/api/apply-planned', {
+  const { ok, data } = await apiFetch('/api/apply-planned', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ platform: platformFilter }),
   });
-  const data = await res.json();
-  if (!res.ok) {
-    showToast(data.error || 'No se pudo iniciar la postulación en lote', 'err');
+  if (!ok) {
+    showToast(data?.error || 'No se pudo iniciar la postulación en lote', 'err');
     return;
   }
   showToast('Iniciando postulación asistida sobre vacantes planeadas...', 'ok');
-  await fetchState();
+  await fetchState(true);
 }
 
 async function updateJobStatus(id, status) {
-  const res = await fetch(`/api/applications/${id}`, {
+  const { ok, data } = await apiFetch(`/api/applications/${id}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ status }),
   });
-  if (res.ok) {
-    showToast(`Estado actualizado a ${status.replace(/_/g, ' ')}`, 'ok');
-    await fetchState();
+  if (!ok) {
+    showToast(data?.error || 'No se pudo actualizar el estado.', 'err');
+    return;
   }
+  showToast(`Estado actualizado a ${status.replace(/_/g, ' ')}`, 'ok');
+  await fetchState(true);
 }
 
 async function saveJobNotes(id) {
   const input = document.getElementById(`noteInput-${id}`);
   if (!input) return;
   const notes = input.value.trim();
-  const res = await fetch(`/api/applications/${id}`, {
+  const { ok, data } = await apiFetch(`/api/applications/${id}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ notes }),
   });
-  if (res.ok) {
+  if (ok) {
     input.blur();
     showToast('Nota guardada en SQLite.', 'ok');
-    await fetchState();
+    await fetchState(true);
   } else {
-    showToast('No se pudo guardar la nota.', 'err');
+    showToast(data?.error || 'No se pudo guardar la nota.', 'err');
   }
 }
 
@@ -761,24 +877,20 @@ function exportCsv(status) {
 }
 
 async function sendPromptResponse(value) {
-  const res = await fetch('/api/prompt/respond', {
+  const { ok, data } = await apiFetch('/api/prompt/respond', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ response: value ?? '' }),
   });
-  const data = await res.json();
-  if (!res.ok) {
-    showToast(data.error || 'Error enviando respuesta', 'err');
+  if (!ok) {
+    showToast(data?.error || 'Error enviando respuesta', 'err');
     return;
   }
   const input = document.getElementById('promptCustomInput');
   if (input) input.value = '';
-  await fetchState();
+  await fetchState(true);
 }
 
-/* ==========================================================================
-   Modal de Configuración Dinámica (Puestos, Ciudades/Estados, Exclusiones)
-   ========================================================================== */
 function openSettingsModal() {
   if (!currentState) return;
   const cfg = currentState.config;
@@ -824,7 +936,7 @@ function renderChipLists() {
         (val, idx) => `
           <span class="chip-item">
             <span>${escapeHtml(val)}</span>
-            <button class="chip-remove" type="button" aria-label="Eliminar" onclick="removeChip('${item.key}', ${idx})">&times;</button>
+            <button class="chip-remove" type="button" aria-label="Eliminar" data-remove-chip="${item.key}" data-chip-index="${idx}">&times;</button>
           </span>
         `,
       )
@@ -852,52 +964,78 @@ function addChip(key) {
 }
 
 function removeChip(key, index) {
+  if (!Array.isArray(draftSettings[key])) return;
   draftSettings[key].splice(index, 1);
   renderChipLists();
 }
 
-async function saveSettings() {
-  const rawYears = Number(document.getElementById('cfgYearsOfExperience').value);
-  const yearsOfExperience =
-    Number.isFinite(rawYears) && rawYears >= 0 ? Math.min(40, Math.round(rawYears)) : 2;
-
-  const payload = {
-    candidateName: document.getElementById('cfgCandidateName').value.trim(),
-    yearsOfExperience,
-    expectedSalary: Number(document.getElementById('cfgExpectedSalary').value) || 18000,
-    minVisibleSalary: Number(document.getElementById('cfgMinSalary').value) || 15000,
-    allowRemote: document.getElementById('cfgAllowRemote').checked,
-    searchQueries: draftSettings.queries,
-    searchLocations: draftSettings.locations,
-    excludedRoles: draftSettings.excluded,
-    customProfileNotes: document.getElementById('cfgCustomNotes').value.trim(),
-  };
-
-  const res = await fetch('/api/settings', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+function setModalButtonsDisabled(backdropId, disabled) {
+  const modal = document.getElementById(backdropId);
+  if (!modal) return;
+  modal.querySelectorAll('button').forEach((btn) => {
+    btn.disabled = disabled;
   });
-  const data = await res.json();
-  if (!res.ok) {
-    showToast(data.error || 'Error guardando configuración', 'err');
-    return;
-  }
+}
 
-  closeSettingsModal();
-  showToast('Configuración guardada. Las nuevas búsquedas usarán estos puestos y lugares.', 'ok');
-  await fetchState();
+async function saveSettings() {
+  if (isMutatingModal) return;
+  isMutatingModal = true;
+  setModalButtonsDisabled('settingsModalBackdrop', true);
+
+  try {
+    const rawYears = Number(document.getElementById('cfgYearsOfExperience').value);
+    const yearsOfExperience =
+      Number.isFinite(rawYears) && rawYears >= 0 ? Math.min(40, Math.round(rawYears)) : 2;
+
+    const payload = {
+      candidateName: document.getElementById('cfgCandidateName').value.trim(),
+      yearsOfExperience,
+      expectedSalary: Number(document.getElementById('cfgExpectedSalary').value) || 18000,
+      minVisibleSalary: Number(document.getElementById('cfgMinSalary').value) || 15000,
+      allowRemote: document.getElementById('cfgAllowRemote').checked,
+      searchQueries: draftSettings.queries,
+      searchLocations: draftSettings.locations,
+      excludedRoles: draftSettings.excluded,
+      customProfileNotes: document.getElementById('cfgCustomNotes').value.trim(),
+    };
+
+    const { ok, data } = await apiFetch('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!ok) {
+      showToast(data?.error || 'Error guardando configuración', 'err');
+      return;
+    }
+
+    closeSettingsModal();
+    showToast('Configuración guardada. Las nuevas búsquedas usarán estos puestos y lugares.', 'ok');
+    await fetchState(true);
+  } finally {
+    isMutatingModal = false;
+    setModalButtonsDisabled('settingsModalBackdrop', false);
+  }
 }
 
 async function resetSettings() {
-  const res = await fetch('/api/settings', { method: 'DELETE' });
-  if (!res.ok) {
-    showToast('No se pudo restablecer la configuración.', 'err');
-    return;
+  if (isMutatingModal) return;
+  isMutatingModal = true;
+  setModalButtonsDisabled('settingsModalBackdrop', true);
+
+  try {
+    const { ok, data } = await apiFetch('/api/settings', { method: 'DELETE' });
+    if (!ok) {
+      showToast(data?.error || 'No se pudo restablecer la configuración.', 'err');
+      return;
+    }
+    closeSettingsModal();
+    showToast('Configuración restablecida a valores base (.env).', 'ok');
+    await fetchState(true);
+  } finally {
+    isMutatingModal = false;
+    setModalButtonsDisabled('settingsModalBackdrop', false);
   }
-  closeSettingsModal();
-  showToast('Configuración restablecida a valores base (.env).', 'ok');
-  await fetchState();
 }
 
 function openCvModal() {
@@ -906,6 +1044,78 @@ function openCvModal() {
 
 function closeCvModal() {
   document.getElementById('cvModalBackdrop').classList.remove('open');
+}
+
+function openClearModal() {
+  if (!currentState) return;
+  const totals = currentState.totals || {};
+  const nonSentCount =
+    Number(totals.planeadas ?? 0) +
+    Number(totals.listasParaValidar ?? 0) +
+    Number(totals.descartadas ?? 0);
+  const sentCount = Number(totals.enviadas ?? 0);
+  const totalCount = Number(totals.total ?? 0);
+
+  const platLabel = platformFilter === 'all' ? 'Todas las plataformas' : (PLATFORM_LABELS[platformFilter] || platformFilter);
+  const statusLabels = {
+    planeada: 'Planeadas',
+    lista_para_validar: 'Por validar',
+    enviada: 'Enviadas',
+    descartada: 'Descartadas',
+    all: 'Todos los estados',
+  };
+  const statusLabel = statusLabels[statusFilter] || statusFilter;
+
+  document.getElementById('clearEvaluatedSummary').textContent =
+    `Se eliminarán ${nonSentCount} vacante(s) planeadas, por validar o descartadas. Tus ${sentCount} postulación(es) enviadas se conservarán intactas.`;
+  document.getElementById('clearFilteredSummary').textContent =
+    `Filtro activo: ${platLabel} · ${statusLabel}. Solo se limpiarán los registros que coinciden con estos dos selectores.`;
+  document.getElementById('clearAllSummary').textContent =
+    `Eliminará las ${totalCount} vacante(s) registradas en SQLite para empezar completamente desde cero.`;
+
+  document.getElementById('clearModalBackdrop').classList.add('open');
+}
+
+function closeClearModal() {
+  document.getElementById('clearModalBackdrop').classList.remove('open');
+}
+
+async function executeClearApplications(scope) {
+  if (isMutatingModal) return;
+  isMutatingModal = true;
+  setModalButtonsDisabled('clearModalBackdrop', true);
+
+  try {
+    const payload = { scope };
+    if (scope === 'filtered') {
+      if (platformFilter !== 'all') payload.platform = platformFilter;
+      if (statusFilter !== 'all') payload.status = statusFilter;
+    }
+
+    const { ok, data } = await apiFetch('/api/applications', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!ok) {
+      showToast(data?.error || 'No se pudieron limpiar las vacantes.', 'err');
+      return;
+    }
+
+    expandedJobIds.clear();
+    closeClearModal();
+    const count = Number(data?.deletedCount ?? 0);
+    showToast(
+      count > 0
+        ? `Listo: se limpiaron ${count} vacante(s).`
+        : 'No había vacantes para limpiar en esa selección.',
+      'ok',
+    );
+    await fetchState(true);
+  } finally {
+    isMutatingModal = false;
+    setModalButtonsDisabled('clearModalBackdrop', false);
+  }
 }
 
 function toggleConsole() {
@@ -933,20 +1143,201 @@ async function copyConsoleLogs() {
   }
 }
 
+/* ==========================================================================
+   Event Listeners y Delegación (100% compatible con CSP script-src 'self')
+   ========================================================================== */
+document.addEventListener('click', (event) => {
+  const target = event.target instanceof Element ? event.target : null;
+  if (!target) return;
+
+  const actionBtn = target.closest('[data-action]');
+  if (actionBtn) {
+    const action = actionBtn.getAttribute('data-action');
+    switch (action) {
+      case 'stop-task':
+        void stopActiveTask();
+        break;
+      case 'open-settings':
+        openSettingsModal();
+        break;
+      case 'close-settings':
+        closeSettingsModal();
+        break;
+      case 'save-settings':
+        void saveSettings();
+        break;
+      case 'reset-settings':
+        void resetSettings();
+        break;
+      case 'open-cv':
+        openCvModal();
+        break;
+      case 'close-cv':
+        closeCvModal();
+        break;
+      case 'open-clear-modal':
+        openClearModal();
+        break;
+      case 'close-clear-modal':
+        closeClearModal();
+        break;
+      case 'scroll-console':
+        scrollToConsole();
+        break;
+      case 'toggle-console':
+        toggleConsole();
+        break;
+      case 'copy-logs':
+        void copyConsoleLogs();
+        break;
+      case 'upload-cv':
+        uploadSelectedCv();
+        break;
+      case 'start-preview':
+        void startPreview();
+        break;
+      case 'apply-planned':
+        void applyAllPlanned();
+        break;
+      case 'send-custom-prompt': {
+        const input = document.getElementById('promptCustomInput');
+        void sendPromptResponse(input ? input.value : '');
+        break;
+      }
+      case 'export-csv':
+        exportCsv(actionBtn.getAttribute('data-csv-status') || '');
+        break;
+      default:
+        break;
+    }
+    return;
+  }
+
+  const promptBtn = target.closest('[data-prompt-value]');
+  if (promptBtn) {
+    void sendPromptResponse(promptBtn.getAttribute('data-prompt-value') || '');
+    return;
+  }
+
+  const loginBtn = target.closest('[data-login-platform]');
+  if (loginBtn) {
+    const plat = loginBtn.getAttribute('data-login-platform');
+    if (plat) void startLogin(plat);
+    return;
+  }
+
+  const viewBtn = target.closest('[data-view-mode]');
+  if (viewBtn) {
+    const mode = viewBtn.getAttribute('data-view-mode');
+    if (mode) setViewMode(mode, viewBtn);
+    return;
+  }
+
+  const platTab = target.closest('[data-platform-filter]');
+  if (platTab) {
+    const plat = platTab.getAttribute('data-platform-filter');
+    if (plat) setPlatformFilter(plat, platTab);
+    return;
+  }
+
+  const statusTab = target.closest('[data-status-filter]');
+  if (statusTab) {
+    const st = statusTab.getAttribute('data-status-filter');
+    if (st) setStatusFilter(st, statusTab);
+    return;
+  }
+
+  const clearBtn = target.closest('[data-clear-scope]');
+  if (clearBtn) {
+    const scope = clearBtn.getAttribute('data-clear-scope');
+    if (scope) void executeClearApplications(scope);
+    return;
+  }
+
+  const addChipBtn = target.closest('[data-add-chip]');
+  if (addChipBtn) {
+    const key = addChipBtn.getAttribute('data-add-chip');
+    if (key) addChip(key);
+    return;
+  }
+
+  const removeChipBtn = target.closest('[data-remove-chip]');
+  if (removeChipBtn) {
+    const key = removeChipBtn.getAttribute('data-remove-chip');
+    const idx = Number(removeChipBtn.getAttribute('data-chip-index'));
+    if (key && Number.isInteger(idx)) {
+      removeChip(key, idx);
+    }
+    return;
+  }
+
+  const jobActionBtn = target.closest('[data-job-action]');
+  if (jobActionBtn) {
+    const jobAction = jobActionBtn.getAttribute('data-job-action');
+    const jobId = Number(jobActionBtn.getAttribute('data-job-id'));
+    if (!Number.isInteger(jobId)) return;
+    if (jobAction === 'apply') {
+      void applySingleJob(jobId);
+    } else if (jobAction === 'status') {
+      const nextStatus = jobActionBtn.getAttribute('data-next-status');
+      if (nextStatus) void updateJobStatus(jobId, nextStatus);
+    } else if (jobAction === 'details') {
+      toggleJobDetails(jobId);
+    } else if (jobAction === 'save-note') {
+      void saveJobNotes(jobId);
+    }
+  }
+});
+
+document.getElementById('cvFileInput')?.addEventListener('change', (e) => {
+  onFilePicked(e.target);
+});
+
+document.getElementById('jobSearchInput')?.addEventListener('input', (e) => {
+  searchQuery = e.target.value || '';
+  render();
+});
+
+[
+  { id: 'inputNewQuery', key: 'queries' },
+  { id: 'inputNewLocation', key: 'locations' },
+  { id: 'inputNewExcluded', key: 'excluded' },
+].forEach(({ id, key }) => {
+  document.getElementById(id)?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      addChip(key);
+    }
+  });
+});
+
+document.getElementById('settingsModalBackdrop')?.addEventListener('click', (e) => {
+  if (e.target === e.currentTarget) closeSettingsModal();
+});
+
+document.getElementById('cvModalBackdrop')?.addEventListener('click', (e) => {
+  if (e.target === e.currentTarget) closeCvModal();
+});
+
+document.getElementById('clearModalBackdrop')?.addEventListener('click', (e) => {
+  if (e.target === e.currentTarget) closeClearModal();
+});
+
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     closeCvModal();
     closeSettingsModal();
+    closeClearModal();
   }
 });
 
 const dropzone = document.getElementById('dropzone');
-dropzone.addEventListener('dragover', (e) => {
+dropzone?.addEventListener('dragover', (e) => {
   e.preventDefault();
   dropzone.classList.add('drag');
 });
-dropzone.addEventListener('dragleave', () => dropzone.classList.remove('drag'));
-dropzone.addEventListener('drop', (e) => {
+dropzone?.addEventListener('dragleave', () => dropzone.classList.remove('drag'));
+dropzone?.addEventListener('drop', (e) => {
   e.preventDefault();
   dropzone.classList.remove('drag');
   const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
@@ -956,7 +1347,15 @@ dropzone.addEventListener('drop', (e) => {
   }
 });
 
-void fetchState();
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    void fetchState(true);
+  }
+});
+
+void fetchState(true);
 setInterval(() => {
-  void fetchState();
+  if (!document.hidden) {
+    void fetchState(false);
+  }
 }, 1300);

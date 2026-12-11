@@ -52,7 +52,7 @@ export class ComputrabajoScraper extends BaseJobScraper {
 
       this.db.recordPlatformLogin(this.platform, this.getPlatformUserDataDir());
       this.interaction.log(
-        `[Computrabajo] Sesión persistida correctamente en: ${this.getPlatformUserDataDir()}`,
+        `[Computrabajo] Sesión persistida correctamente en: user-data/${this.platform}`,
       );
     } finally {
       await this.closeBrowserSafely(context);
@@ -99,17 +99,30 @@ export class ComputrabajoScraper extends BaseJobScraper {
             }
 
             const searchUrl = this.buildSearchUrl(query, searchLocation, pageNumber);
-            await page.goto(searchUrl, { waitUntil: 'domcontentloaded' });
-            await humanDelay(1800, 3000);
-            await humanScroll(page, undefined, 750);
+            let cards: ComputrabajoCard[] = [];
+            try {
+              await page.goto(searchUrl, { waitUntil: 'domcontentloaded' });
+              await humanDelay(1800, 3000);
+              await humanScroll(page, undefined, 750);
 
-            let cards = await this.collectCards(page);
-            if (cards.length === 0 && pageNumber === 1) {
-              // Fallback por query parameter genérico
-              const fallbackUrl = `https://mx.computrabajo.com/empleos?q=${encodeURIComponent(query)}`;
-              await page.goto(fallbackUrl, { waitUntil: 'domcontentloaded' });
-              await humanDelay(1600, 2800);
               cards = await this.collectCards(page);
+              if (cards.length === 0 && pageNumber === 1) {
+                // Fallback por query parameter genérico
+                const fallbackUrl = `https://mx.computrabajo.com/empleos?q=${encodeURIComponent(query)}`;
+                await page.goto(fallbackUrl, { waitUntil: 'domcontentloaded' });
+                await humanDelay(1600, 2800);
+                cards = await this.collectCards(page);
+              }
+            } catch (navError) {
+              if (this.interaction.isCancelled()) {
+                break;
+              }
+              stats.errors += 1;
+              const msg = navError instanceof Error ? navError.message : String(navError);
+              this.interaction.warn(
+                `[Computrabajo Preview] Error cargando búsqueda "${query}" (${searchLocation}): ${msg}`,
+              );
+              break;
             }
 
             if (cards.length === 0) {
@@ -183,16 +196,25 @@ export class ComputrabajoScraper extends BaseJobScraper {
     jobUrl: string,
     existingRecord?: ExistingJobMeta,
   ): Promise<'lista_para_validar' | 'enviada' | 'descartada' | 'error'> {
+    let safeJobUrl: string;
+    try {
+      safeJobUrl = this.assertSafeUrl(jobUrl);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.interaction.error(`[Computrabajo] URL rechazada: ${msg}`);
+      return 'error';
+    }
+
     const jobId =
       existingRecord?.jobId ??
-      crypto.createHash('sha1').update(jobUrl).digest('hex').slice(0, 12);
+      crypto.createHash('sha1').update(safeJobUrl).digest('hex').slice(0, 12);
 
     const { context, page } = await this.launchPersistentBrowser(false);
     try {
-      await page.goto(jobUrl, { waitUntil: 'domcontentloaded' });
+      await page.goto(safeJobUrl, { waitUntil: 'domcontentloaded' });
       await humanDelay(1800, 3000);
 
-      const job = await this.extractJobDetails(page, { jobId, url: jobUrl });
+      const job = await this.extractJobDetails(page, { jobId, url: safeJobUrl });
       if (existingRecord?.title && job.title.startsWith('Vacante ')) {
         job.title = existingRecord.title;
       }
@@ -270,11 +292,23 @@ export class ComputrabajoScraper extends BaseJobScraper {
             }
 
             const searchUrl = this.buildSearchUrl(query, searchLocation, pageNumber);
-            await page.goto(searchUrl, { waitUntil: 'domcontentloaded' });
-            await humanDelay(1800, 3000);
-            await humanScroll(page, undefined, 750);
-
-            const cards = await this.collectCards(page);
+            let cards: ComputrabajoCard[] = [];
+            try {
+              await page.goto(searchUrl, { waitUntil: 'domcontentloaded' });
+              await humanDelay(1800, 3000);
+              await humanScroll(page, undefined, 750);
+              cards = await this.collectCards(page);
+            } catch (navError) {
+              if (this.interaction.isCancelled()) {
+                break;
+              }
+              stats.skippedOrErrors += 1;
+              const msg = navError instanceof Error ? navError.message : String(navError);
+              this.interaction.warn(
+                `[Computrabajo] Error cargando búsqueda "${query}" (${searchLocation}): ${msg}`,
+              );
+              break;
+            }
             if (cards.length === 0) {
               break;
             }
@@ -438,20 +472,6 @@ export class ComputrabajoScraper extends BaseJobScraper {
     };
   }
 
-  private async firstText(page: Page, selectors: string[]): Promise<string> {
-    for (const sel of selectors) {
-      const loc = page.locator(sel).first();
-      if (!(await loc.isVisible().catch(() => false))) {
-        continue;
-      }
-      const text = (await loc.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
-      if (text) {
-        return text;
-      }
-    }
-    return '';
-  }
-
   private async handleComputrabajoApplyPage(
     page: Page,
     job: ScrapedJob,
@@ -509,16 +529,7 @@ export class ComputrabajoScraper extends BaseJobScraper {
 
     await page.bringToFront().catch(() => {});
     if (submitCandidate) {
-      await submitCandidate.scrollIntoViewIfNeeded().catch(() => {});
-      await submitCandidate
-        .evaluate((el) => {
-          if (el instanceof HTMLElement) {
-            el.style.outline = '4px solid #ff3b30';
-            el.style.outlineOffset = '3px';
-            el.style.boxShadow = '0 0 16px rgba(255, 59, 48, 0.85)';
-          }
-        })
-        .catch(() => {});
+      await this.highlightSafetyBrakeButton(submitCandidate);
     }
 
     this.interaction.log('\n==============================================================');
@@ -574,6 +585,9 @@ export class ComputrabajoScraper extends BaseJobScraper {
     );
     const count = await inputs.count().catch(() => 0);
     for (let i = 0; i < count; i++) {
+      if (this.interaction.isCancelled()) {
+        return;
+      }
       const input = inputs.nth(i);
       if (
         !(await input.isVisible().catch(() => false)) ||
@@ -592,9 +606,14 @@ export class ComputrabajoScraper extends BaseJobScraper {
         continue;
       }
 
+      const inputType = ((await input.getAttribute('type').catch(() => 'text')) ?? 'text').toLowerCase();
+      const tagName = await input.evaluate((el) => el.tagName.toLowerCase()).catch(() => 'input');
+      const fieldType =
+        tagName === 'textarea' ? 'textarea' : inputType === 'number' ? 'number' : 'text';
+
       const result = await this.ai.resolveFieldAnswer({
         label,
-        fieldType: 'text',
+        fieldType,
         jobTitle: job.title,
         company: job.company,
       });

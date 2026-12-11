@@ -65,6 +65,7 @@ export class TerminalInteractionBridge implements InteractionBridge {
 export class WebInteractionBridge implements InteractionBridge {
   private readonly logs: string[] = [];
   private readonly maxLogs = 300;
+  private logSeq = 0;
   private cancelled = false;
   private abortHandler: (() => Promise<void> | void) | null = null;
   private pending: {
@@ -142,6 +143,14 @@ export class WebInteractionBridge implements InteractionBridge {
     return [...this.logs];
   }
 
+  getLogCount(): number {
+    return this.logs.length;
+  }
+
+  getLogSequence(): number {
+    return this.logSeq;
+  }
+
   getPendingPrompt(): PendingInteraction | null {
     return this.pending ? { ...this.pending.info } : null;
   }
@@ -170,6 +179,7 @@ export class WebInteractionBridge implements InteractionBridge {
     const lines = entry.split(/\r?\n/);
     for (const line of lines) {
       this.logs.push(line);
+      this.logSeq += 1;
       if (this.logs.length > this.maxLogs) {
         this.logs.shift();
       }

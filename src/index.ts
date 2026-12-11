@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import fs from 'node:fs';
 import { getEffectiveProfileAndConfig, getRuntimeConfig } from './config/profile.js';
-import type { JobPlatform } from './scrapers/base.scraper.js';
+import { isJobPlatform, type JobPlatform } from './types/contracts.js';
 import { createScraper, SUPPORTED_PLATFORMS } from './scrapers/factory.js';
 import { startWebServer } from './server/web.server.js';
 import { AiService } from './services/ai.service.js';
@@ -22,8 +22,8 @@ function parsePlatformSelection(rawArg: string | undefined): JobPlatform[] {
     return [...SUPPORTED_PLATFORMS];
   }
   const normalized = rawArg.trim().toLowerCase();
-  if ((SUPPORTED_PLATFORMS as readonly string[]).includes(normalized)) {
-    return [normalized as JobPlatform];
+  if (isJobPlatform(normalized)) {
+    return [normalized];
   }
   return ['linkedin'];
 }
@@ -221,8 +221,13 @@ async function runBotFlow(
   return true;
 }
 
-async function runWebDashboard(db: DbService): Promise<void> {
+async function runWebDashboard(
+  db: DbService,
+  onSignalCleanup: (closer: () => Promise<void>) => void,
+): Promise<void> {
   const started = await startWebServer({ db });
+  onSignalCleanup(() => started.close());
+
   console.log('\n==============================================================');
   console.log(` PANEL WEB LOCAL ACTIVO: ${started.url}`);
   console.log(' Desde ahí puedes:');
@@ -234,11 +239,7 @@ async function runWebDashboard(db: DbService): Promise<void> {
   console.log('==============================================================');
 
   await new Promise<void>((resolve) => {
-    const onStop = (): void => {
-      void started.close().finally(resolve);
-    };
-    process.once('SIGINT', onStop);
-    process.once('SIGTERM', onStop);
+    started.server.once('close', resolve);
   });
 }
 
@@ -247,23 +248,51 @@ async function main(): Promise<void> {
   const prompt = new TerminalPrompt();
   const db = new DbService(config.dbPath);
 
+  let activeWebCloser: (() => Promise<void>) | null = null;
+  let cleanedUp = false;
+
   const cleanup = (): void => {
+    if (cleanedUp) {
+      return;
+    }
+    cleanedUp = true;
     db.close();
     prompt.close();
   };
 
-  process.on('SIGINT', () => {
+  let shuttingDown = false;
+  const handleSignal = (): void => {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
     console.log('\n[Interrupción] Cerrando aplicación de forma segura...');
+    const closer = activeWebCloser;
+    activeWebCloser = null;
+    if (closer) {
+      void closer()
+        .catch(() => {})
+        .finally(() => {
+          cleanup();
+          process.exit(0);
+        });
+      return;
+    }
     cleanup();
     process.exit(0);
-  });
+  };
+
+  process.on('SIGINT', handleSignal);
+  process.on('SIGTERM', handleSignal);
 
   try {
     const argv = process.argv.slice(2);
     printBanner();
 
     if (argv.includes('--ui')) {
-      await runWebDashboard(db);
+      await runWebDashboard(db, (closer) => {
+        activeWebCloser = closer;
+      });
       return;
     }
 
@@ -308,7 +337,9 @@ async function main(): Promise<void> {
 
       switch (choice) {
         case '1':
-          await runWebDashboard(db);
+          await runWebDashboard(db, (closer) => {
+            activeWebCloser = closer;
+          });
           exitRequested = true;
           break;
         case '2': {

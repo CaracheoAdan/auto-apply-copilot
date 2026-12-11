@@ -1,71 +1,32 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
+import {
+  isJobPlatform,
+  type ApplicationRecord,
+  type ApplicationStats,
+  type ApplicationStatus,
+  type ClearApplicationsScope,
+  type JobPlatform,
+  type NewApplicationRecord,
+  type PlatformSessionRecord,
+  type UserBotSettings,
+} from '../types/contracts.js';
+import {
+  sanitizeExternalUrl,
+  validateStoredUserSettings,
+} from '../validation/schemas.js';
 
-export type ApplicationStatus =
-  | 'planeada'
-  | 'descartada'
-  | 'lista_para_validar'
-  | 'enviada';
-
-export interface ApplicationRecord {
-  id: number;
-  platform: string;
-  job_id: string | null;
-  url: string;
-  title: string;
-  company: string;
-  location: string | null;
-  status: ApplicationStatus;
-  reason: string | null;
-  score: number;
-  role_detected: string | null;
-  description_snippet: string | null;
-  applied_at: string | null;
-  notes: string | null;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface UserBotSettings {
-  candidateName?: string;
-  searchQueries?: string[];
-  searchLocations?: string[];
-  allowRemote?: boolean;
-  excludedRoles?: string[];
-  expectedSalary?: number;
-  minVisibleSalary?: number;
-  yearsOfExperience?: number;
-  customProfileNotes?: string;
-}
-
-export interface NewApplicationRecord {
-  platform: string;
-  jobId?: string;
-  url: string;
-  title: string;
-  company: string;
-  location?: string;
-  status: ApplicationStatus;
-  reason?: string;
-  score?: number;
-  roleDetected?: string;
-  descriptionSnippet?: string;
-}
-
-export interface ApplicationStats {
-  total: number;
-  planeadas: number;
-  descartadas: number;
-  listasParaValidar: number;
-  enviadas: number;
-}
-
-export interface PlatformSessionRecord {
-  platform: string;
-  last_login_at: string;
-  user_data_dir: string;
-}
+export type {
+  ApplicationRecord,
+  ApplicationStats,
+  ApplicationStatus,
+  ClearApplicationsScope,
+  JobPlatform,
+  NewApplicationRecord,
+  PlatformSessionRecord,
+  UserBotSettings,
+};
 
 /**
  * Servicio de persistencia en SQLite para registrar vacantes planeadas, descartadas,
@@ -80,6 +41,8 @@ export class DbService {
 
     this.db = new Database(dbPath);
     this.db.pragma('journal_mode = WAL');
+    this.db.pragma('busy_timeout = 5000');
+    this.db.pragma('foreign_keys = ON');
     this.initSchema();
   }
 
@@ -104,6 +67,9 @@ export class DbService {
 
       CREATE INDEX IF NOT EXISTS idx_applications_status
         ON applications(status);
+
+      CREATE INDEX IF NOT EXISTS idx_applications_platform_status_updated
+        ON applications(platform, status, updated_at DESC);
 
       CREATE TABLE IF NOT EXISTS platform_sessions (
         platform TEXT PRIMARY KEY,
@@ -209,10 +175,10 @@ export class DbService {
   /**
    * Verifica si la vacante ya fue evaluada/procesada previamente.
    */
-  hasBeenProcessed(url: string, platform = 'linkedin', jobId?: string): boolean {
+  hasBeenProcessed(url: string, platform: JobPlatform = 'linkedin', jobId?: string): boolean {
     if (jobId) {
       const byJobId = this.db
-        .prepare<[string, string], { id: number }>(
+        .prepare<[JobPlatform, string], { id: number }>(
           'SELECT id FROM applications WHERE platform = ? AND job_id = ? LIMIT 1',
         )
         .get(platform, jobId);
@@ -232,6 +198,11 @@ export class DbService {
    * Inserta o actualiza el registro completo de una vacante.
    */
   upsertApplication(record: NewApplicationRecord): void {
+    const safeUrl = sanitizeExternalUrl(record.url);
+    if (!safeUrl) {
+      throw new Error('URL de vacante inválida o con protocolo no permitido.');
+    }
+
     const stmt = this.db.prepare(`
       INSERT INTO applications (
         platform, job_id, url, title, company, location, status, reason,
@@ -263,13 +234,13 @@ export class DbService {
     stmt.run({
       platform: record.platform,
       jobId: record.jobId ?? null,
-      url: record.url,
+      url: safeUrl,
       title: record.title,
       company: record.company,
       location: record.location ?? null,
       status: record.status,
       reason: record.reason ?? null,
-      score: record.score ?? 0,
+      score: Math.max(0, Math.min(100, Math.round(record.score ?? 0))),
       roleDetected: record.roleDetected ?? null,
       descriptionSnippet: record.descriptionSnippet ?? null,
     });
@@ -278,9 +249,9 @@ export class DbService {
   /**
    * Actualiza estado y motivo opcional por URL.
    */
-  updateStatus(url: string, status: ApplicationStatus, reason?: string): void {
+  updateStatus(url: string, status: ApplicationStatus, reason?: string): boolean {
     if (reason !== undefined) {
-      this.db
+      const info = this.db
         .prepare<[ApplicationStatus, string, ApplicationStatus, string]>(
           `UPDATE applications
            SET status = ?,
@@ -293,10 +264,10 @@ export class DbService {
            WHERE url = ?`,
         )
         .run(status, reason, status, url);
-      return;
+      return info.changes > 0;
     }
 
-    this.db
+    const info = this.db
       .prepare<[ApplicationStatus, ApplicationStatus, string]>(
         `UPDATE applications
          SET status = ?,
@@ -308,51 +279,64 @@ export class DbService {
          WHERE url = ?`,
       )
       .run(status, status, url);
+    return info.changes > 0;
   }
 
   /**
-   * Actualiza estado y motivo opcional por ID numérico.
+   * Actualiza atómicamente estado, motivo y/o notas por ID numérico.
+   * Devuelve false si no existe ninguna fila con ese ID.
    */
-  updateStatusById(id: number, status: ApplicationStatus, reason?: string): void {
-    if (reason !== undefined) {
-      this.db
-        .prepare<[ApplicationStatus, string, ApplicationStatus, number]>(
-          `UPDATE applications
-           SET status = ?,
-               reason = ?,
-               applied_at = CASE
-                 WHEN ? = 'enviada' THEN COALESCE(applied_at, datetime('now', 'localtime'))
-                 ELSE applied_at
-               END,
-               updated_at = datetime('now', 'localtime')
-           WHERE id = ?`,
-        )
-        .run(status, reason, status, id);
-      return;
+  updateApplicationById(
+    id: number,
+    updates: { status?: ApplicationStatus; reason?: string; notes?: string },
+  ): boolean {
+    const sets: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (updates.status !== undefined) {
+      sets.push('status = ?');
+      params.push(updates.status);
+      sets.push(
+        `applied_at = CASE
+           WHEN ? = 'enviada' THEN COALESCE(applied_at, datetime('now', 'localtime'))
+           ELSE applied_at
+         END`,
+      );
+      params.push(updates.status);
     }
 
-    this.db
-      .prepare<[ApplicationStatus, ApplicationStatus, number]>(
-        `UPDATE applications
-         SET status = ?,
-             applied_at = CASE
-               WHEN ? = 'enviada' THEN COALESCE(applied_at, datetime('now', 'localtime'))
-               ELSE applied_at
-             END,
-             updated_at = datetime('now', 'localtime')
-         WHERE id = ?`,
+    if (updates.reason !== undefined) {
+      sets.push('reason = ?');
+      params.push(updates.reason);
+    }
+
+    if (updates.notes !== undefined) {
+      sets.push('notes = ?');
+      params.push(updates.notes);
+    }
+
+    if (sets.length === 0) {
+      return false;
+    }
+
+    sets.push("updated_at = datetime('now', 'localtime')");
+    params.push(id);
+
+    const info = this.db
+      .prepare<Array<string | number>>(
+        `UPDATE applications SET ${sets.join(', ')} WHERE id = ?`,
       )
-      .run(status, status, id);
+      .run(...params);
+
+    return info.changes > 0;
   }
 
-  updateNotesById(id: number, notes: string): void {
-    this.db
-      .prepare<[string, number]>(
-        `UPDATE applications
-         SET notes = ?, updated_at = datetime('now', 'localtime')
-         WHERE id = ?`,
-      )
-      .run(notes, id);
+  updateStatusById(id: number, status: ApplicationStatus, reason?: string): boolean {
+    return this.updateApplicationById(id, { status, reason });
+  }
+
+  updateNotesById(id: number, notes: string): boolean {
+    return this.updateApplicationById(id, { notes });
   }
 
   getApplicationById(id: number): ApplicationRecord | undefined {
@@ -368,9 +352,10 @@ export class DbService {
   }
 
   getApplications(filters?: {
-    platform?: string;
+    platform?: JobPlatform | 'all';
     status?: ApplicationStatus;
     limit?: number;
+    offset?: number;
   }): ApplicationRecord[] {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
@@ -385,8 +370,9 @@ export class DbService {
     }
 
     const whereClause = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const limit = filters?.limit ?? 100;
-    params.push(limit);
+    const limit = Math.max(1, Math.min(5000, filters?.limit ?? 100));
+    const offset = Math.max(0, filters?.offset ?? 0);
+    params.push(limit, offset);
 
     return this.db
       .prepare<Array<string | number>, ApplicationRecord>(
@@ -395,9 +381,33 @@ export class DbService {
          FROM applications
          ${whereClause}
          ORDER BY COALESCE(applied_at, updated_at) DESC, id DESC
-         LIMIT ?`,
+         LIMIT ? OFFSET ?`,
       )
       .all(...params);
+  }
+
+  getApplicationsCount(filters?: {
+    platform?: JobPlatform | 'all';
+    status?: ApplicationStatus;
+  }): number {
+    const clauses: string[] = [];
+    const params: string[] = [];
+
+    if (filters?.platform && filters.platform !== 'all') {
+      clauses.push('platform = ?');
+      params.push(filters.platform);
+    }
+    if (filters?.status) {
+      clauses.push('status = ?');
+      params.push(filters.status);
+    }
+
+    const whereClause = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const row = this.db
+      .prepare<string[], { total: number }>(`SELECT COUNT(*) AS total FROM applications ${whereClause}`)
+      .get(...params);
+
+    return row?.total ?? 0;
   }
 
   getStats(): ApplicationStats {
@@ -428,8 +438,8 @@ export class DbService {
     };
   }
 
-  getStatsByPlatform(): Record<string, ApplicationStats> {
-    const base: Record<string, ApplicationStats> = {
+  getStatsByPlatform(): Record<JobPlatform, ApplicationStats> {
+    const base: Record<JobPlatform, ApplicationStats> = {
       linkedin: { total: 0, planeadas: 0, descartadas: 0, listasParaValidar: 0, enviadas: 0 },
       indeed: { total: 0, planeadas: 0, descartadas: 0, listasParaValidar: 0, enviadas: 0 },
       computrabajo: { total: 0, planeadas: 0, descartadas: 0, listasParaValidar: 0, enviadas: 0 },
@@ -457,21 +467,23 @@ export class DbService {
       .all();
 
     for (const row of rows) {
-      base[row.platform] = {
-        total: row.total,
-        planeadas: row.planeadas ?? 0,
-        descartadas: row.descartadas ?? 0,
-        listasParaValidar: row.listasParaValidar ?? 0,
-        enviadas: row.enviadas ?? 0,
-      };
+      if (isJobPlatform(row.platform)) {
+        base[row.platform] = {
+          total: row.total,
+          planeadas: row.planeadas ?? 0,
+          descartadas: row.descartadas ?? 0,
+          listasParaValidar: row.listasParaValidar ?? 0,
+          enviadas: row.enviadas ?? 0,
+        };
+      }
     }
 
     return base;
   }
 
-  recordPlatformLogin(platform: string, userDataDir: string): void {
+  recordPlatformLogin(platform: JobPlatform, userDataDir: string): void {
     this.db
-      .prepare<[string, string]>(
+      .prepare<[JobPlatform, string]>(
         `INSERT INTO platform_sessions (platform, last_login_at, user_data_dir)
          VALUES (?, datetime('now', 'localtime'), ?)
          ON CONFLICT(platform) DO UPDATE SET
@@ -501,15 +513,16 @@ export class DbService {
     }
 
     try {
-      const parsed = JSON.parse(row.value) as UserBotSettings;
-      return parsed && typeof parsed === 'object' ? parsed : {};
+      const parsed: unknown = JSON.parse(row.value);
+      return validateStoredUserSettings(parsed);
     } catch {
       return {};
     }
   }
 
   saveUserSettings(settings: UserBotSettings): UserBotSettings {
-    const json = JSON.stringify(settings);
+    const sanitized = validateStoredUserSettings(settings);
+    const json = JSON.stringify(sanitized);
     this.db
       .prepare<[string, string]>(
         `INSERT INTO bot_settings (key, value, updated_at)
@@ -519,15 +532,78 @@ export class DbService {
            updated_at = datetime('now', 'localtime')`,
       )
       .run('profile_and_search', json);
-    return settings;
+    return sanitized;
   }
 
   clearUserSettings(): void {
     this.db.prepare<[string]>('DELETE FROM bot_settings WHERE key = ?').run('profile_and_search');
   }
 
+  getDataVersion(): string {
+    const appVer = this.db
+      .prepare<[], { c: number; m: string | null; maxId: number | null }>(
+        'SELECT COUNT(*) AS c, MAX(updated_at) AS m, MAX(id) AS maxId FROM applications',
+      )
+      .get();
+    const sessVer = this.db
+      .prepare<[], { c: number; m: string | null }>(
+        'SELECT COUNT(*) AS c, MAX(last_login_at) AS m FROM platform_sessions',
+      )
+      .get();
+    const setVer = this.db
+      .prepare<[string], { u: string | null }>(
+        'SELECT updated_at AS u FROM bot_settings WHERE key = ? LIMIT 1',
+      )
+      .get('profile_and_search');
+
+    return `${appVer?.c ?? 0}:${appVer?.m ?? ''}:${appVer?.maxId ?? 0}|${sessVer?.c ?? 0}:${sessVer?.m ?? ''}|${setVer?.u ?? ''}`;
+  }
+
   getRecentApplications(limit = 15): ApplicationRecord[] {
     return this.getApplications({ limit });
+  }
+
+  /**
+   * Elimina vacantes registradas según alcance:
+   * - evaluated_only: borra planeada, lista_para_validar y descartada (conserva 'enviada').
+   * - filtered: borra según filtros de platform y/o status.
+   * - all: limpia por completo la tabla applications.
+   */
+  clearApplications(options: {
+    scope: ClearApplicationsScope;
+    platform?: JobPlatform;
+    status?: ApplicationStatus;
+  }): number {
+    if (options.scope === 'all') {
+      const info = this.db.prepare('DELETE FROM applications').run();
+      return info.changes;
+    }
+
+    const clauses: string[] = [];
+    const params: string[] = [];
+
+    if (options.scope === 'evaluated_only') {
+      clauses.push("status != 'enviada'");
+      if (options.platform) {
+        clauses.push('platform = ?');
+        params.push(options.platform);
+      }
+    } else {
+      if (options.platform) {
+        clauses.push('platform = ?');
+        params.push(options.platform);
+      }
+      if (options.status) {
+        clauses.push('status = ?');
+        params.push(options.status);
+      }
+    }
+
+    const whereClause = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const info = this.db
+      .prepare<string[]>(`DELETE FROM applications ${whereClause}`)
+      .run(...params);
+    return info.changes;
   }
 
   close(): void {

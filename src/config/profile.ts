@@ -50,20 +50,54 @@ export interface BotRuntimeConfig {
   headless: boolean;
 }
 
-function parsePositiveInt(raw: string | undefined, fallback: number): number {
-  if (!raw) {
+function parsePositiveInt(
+  raw: string | undefined,
+  fallback: number,
+  options?: { min?: number; max?: number; envName?: string },
+): number {
+  if (!raw || raw.trim() === '') {
     return fallback;
   }
   const parsed = Number.parseInt(raw.trim(), 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+  const min = options?.min ?? 1;
+  const max = options?.max ?? Number.MAX_SAFE_INTEGER;
+  if (!Number.isFinite(parsed) || parsed < min || parsed > max) {
+    if (options?.envName) {
+      console.warn(
+        `[Config] Variable ${options.envName}="${raw}" fuera de rango (${min}..${max}); usando ${fallback}.`,
+      );
+    }
+    return fallback;
+  }
+  return parsed;
 }
 
-function parseNonNegativeInt(raw: string | undefined, fallback: number): number {
-  if (!raw) {
+function parseNonNegativeInt(
+  raw: string | undefined,
+  fallback: number,
+  options?: { max?: number; envName?: string },
+): number {
+  if (!raw || raw.trim() === '') {
     return fallback;
   }
   const parsed = Number.parseInt(raw.trim(), 10);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+  const max = options?.max ?? 40;
+  if (!Number.isFinite(parsed) || parsed < 0 || parsed > max) {
+    if (options?.envName) {
+      console.warn(
+        `[Config] Variable ${options.envName}="${raw}" fuera de rango (0..${max}); usando ${fallback}.`,
+      );
+    }
+    return fallback;
+  }
+  return parsed;
+}
+
+/**
+ * Valida y retorna el puerto HTTP del panel web (0..65535).
+ */
+export function getServerPort(): number {
+  return parseNonNegativeInt(process.env.PORT, 3000, { max: 65535, envName: 'PORT' });
 }
 
 function parseBoolean(raw: string | undefined, fallback: boolean): boolean {
@@ -103,26 +137,41 @@ function parseLocationList(raw: string | undefined, fallback: string[]): string[
 }
 
 /**
- * Devuelve el perfil configurado de Adán Javier Campos Caracheo combinando
- * sus datos reales con las variables de entorno para CV, salario y contacto.
+ * Devuelve el perfil base configurado combinando valores genéricos por defecto
+ * con las variables de entorno para identidad, CV, salario y contacto.
  */
 export function getCandidateProfile(): CandidateProfile {
   const cvPath = path.resolve(process.env.CV_PATH?.trim() || './cv.pdf');
+  const fullName = process.env.CANDIDATE_NAME?.trim() || 'Candidato';
+  const nameParts = fullName.split(/\s+/).filter(Boolean);
+  const firstName =
+    nameParts.length > 1 ? nameParts.slice(0, nameParts.length - 1).join(' ') : fullName;
+  const lastName = nameParts.length > 1 ? (nameParts[nameParts.length - 1] ?? '') : '';
+
   const expectedSalary = parsePositiveInt(
     process.env.EXPECTED_SALARY ?? process.env.SALARY_EXPECTATION_MXN,
     18000,
+    { min: 1000, max: 1000000, envName: 'EXPECTED_SALARY' },
   );
-  const minVisibleSalary = parsePositiveInt(process.env.MIN_VISIBLE_SALARY, 15000);
-  const yearsOfExperience = parseNonNegativeInt(process.env.YEARS_OF_EXPERIENCE, 2);
+  const rawMinSalary = parsePositiveInt(process.env.MIN_VISIBLE_SALARY, 15000, {
+    min: 1000,
+    max: 1000000,
+    envName: 'MIN_VISIBLE_SALARY',
+  });
+  const minVisibleSalary = Math.min(rawMinSalary, expectedSalary);
+  const yearsOfExperience = parseNonNegativeInt(process.env.YEARS_OF_EXPERIENCE, 2, {
+    max: 40,
+    envName: 'YEARS_OF_EXPERIENCE',
+  });
   const expectedSalaryText =
     process.env.EXPECTED_SALARY_TEXT?.trim() ||
     process.env.SALARY_EXPECTATION_TEXT?.trim() ||
     `${expectedSalary.toLocaleString('es-MX')} MXN mensuales brutos (negociable según prestaciones)`;
 
   return {
-    fullName: 'Adán Javier Campos Caracheo',
-    firstName: 'Adán Javier',
-    lastName: 'Campos Caracheo',
+    fullName,
+    firstName,
+    lastName,
     email: process.env.CANDIDATE_EMAIL?.trim() || '',
     phone: process.env.CANDIDATE_PHONE?.trim() || '',
     cvPath,
@@ -153,9 +202,11 @@ export function getCandidateProfile(): CandidateProfile {
     networkKnowledgeScope:
       'Conocimientos de redes básicos/operativos (TCP/IP, VLANs básicas, cableado, diagnóstico de conectividad), no de arquitectura avanzada de redes.',
     customProfileNotes: '',
-    education: 'Ingeniería en Sistemas Computacionales (TecNM Celaya)',
+    education:
+      process.env.CANDIDATE_EDUCATION?.trim() || 'Formación profesional (según cv.pdf)',
     experienceSummary:
-      'Information Technology Engineer en Totebin Empaques y prácticas profesionales en TI en Gentherm, administrando infraestructura TI, servidores, soporte técnico Nivel 2, mantenimiento preventivo/correctivo, bases de datos (PostgreSQL, SQL Server) y ERP Odoo.',
+      process.env.CANDIDATE_EXPERIENCE_SUMMARY?.trim() ||
+      'Resumen profesional basado en el texto extraído de cv.pdf.',
     keySkills: [
       'Soporte Técnico Nivel 2 / Help Desk Avanzado',
       'Infraestructura TI',
@@ -206,7 +257,11 @@ export function getRuntimeConfig(): BotRuntimeConfig {
       process.env.SEARCH_LOCATIONS ?? process.env.SEARCH_LOCATION,
       defaultLocations,
     ),
-    maxApplicationsPerRun: parsePositiveInt(process.env.MAX_APPLICATIONS_PER_RUN, 10),
+    maxApplicationsPerRun: parsePositiveInt(process.env.MAX_APPLICATIONS_PER_RUN, 10, {
+      min: 1,
+      max: 100,
+      envName: 'MAX_APPLICATIONS_PER_RUN',
+    }),
     userDataDir: path.resolve(process.env.USER_DATA_DIR?.trim() || './user-data'),
     dbPath: path.resolve(process.env.DB_PATH?.trim() || './data/applications.db'),
     headless: parseBoolean(process.env.HEADLESS, false),
@@ -290,6 +345,8 @@ export function getEffectiveProfileAndConfig(db?: DbService): {
     // Si el usuario editó manualmente exclusiones (por ejemplo para otra carrera), limpiar notas rígidas de redes IT
     profile.networkKnowledgeScope = '';
   }
+
+  profile.minVisibleSalary = Math.min(profile.minVisibleSalary, profile.expectedSalary);
 
   return { profile, config, hasCustomSettings };
 }

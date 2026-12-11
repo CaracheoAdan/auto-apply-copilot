@@ -1,5 +1,9 @@
 import { GoogleGenAI, Type, type Schema } from '@google/genai';
 import { buildProfileContextForAI, type CandidateProfile } from '../config/profile.js';
+import {
+  validateGeminiFormAnswer,
+  validateGeminiJobEvaluation,
+} from '../validation/schemas.js';
 
 export interface JobDetails {
   title: string;
@@ -69,21 +73,32 @@ const FORM_ANSWER_SCHEMA: Schema = {
 };
 
 /**
- * Servicio de inteligencia artificial con @google/genai (gemini-2.5-flash)
- * que combina las reglas de perfil con el texto real extraído de ./cv.pdf.
+ * Servicio de inteligencia artificial con @google/genai (Gemini AI)
+ * que combina las reglas de perfil con el texto real extraído de ./cv.pdf,
+ * con timeouts acotados, reintentos con jitter y validación estricta de JSON.
  */
 export class AiService {
   private readonly ai: GoogleGenAI | null;
   private readonly model: string;
   private readonly profile: CandidateProfile;
   private readonly profileContext: string;
+  private readonly timeoutMs: number;
+  private readonly isCancelledFn: () => boolean;
 
-  constructor(apiKey: string, model: string, profile: CandidateProfile, cvText = '') {
+  constructor(
+    apiKey: string,
+    model: string,
+    profile: CandidateProfile,
+    cvText = '',
+    options?: { timeoutMs?: number; isCancelled?: () => boolean },
+  ) {
     const hasValidKey = Boolean(apiKey && apiKey !== 'tu_api_key_de_google_ai_studio');
     this.ai = hasValidKey ? new GoogleGenAI({ apiKey }) : null;
     this.model = model;
     this.profile = profile;
     this.profileContext = buildProfileContextForAI(profile, cvText);
+    this.timeoutMs = options?.timeoutMs ?? 35_000;
+    this.isCancelledFn = options?.isCancelled ?? (() => false);
   }
 
   private getClient(): GoogleGenAI {
@@ -102,18 +117,43 @@ export class AiService {
     );
   }
 
+  private async withTimeout<T>(promise: Promise<T>): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<T>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error(`Tiempo de espera agotado (${this.timeoutMs}ms) llamando a Gemini.`));
+          }, this.timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
   private async withRetry<T>(fn: () => Promise<T>, maxRetries = 3): Promise<T> {
     let lastError: unknown;
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      if (this.isCancelledFn()) {
+        throw new Error('Tarea detenida por el usuario.');
+      }
       try {
-        return await fn();
+        return await this.withTimeout(fn());
       } catch (error) {
         lastError = error;
+        if (this.isCancelledFn()) {
+          throw new Error('Tarea detenida por el usuario.');
+        }
         if (this.isNonRetryableError(error)) {
           throw error instanceof Error ? error : new Error(String(error));
         }
         if (attempt < maxRetries) {
-          const waitMs = 1500 * attempt;
+          const jitter = Math.floor(Math.random() * 400);
+          const waitMs = 1500 * attempt + jitter;
           await new Promise<void>((resolve) => {
             setTimeout(resolve, waitMs);
           });
@@ -197,10 +237,11 @@ export class AiService {
         throw new Error('Gemini devolvió una respuesta vacía al evaluar la vacante.');
       }
 
-      const parsed = JSON.parse(rawText) as JobEvaluationResult;
-      let aplica = Boolean(parsed.aplica);
-      let razon = parsed.razon?.trim() || 'Sin razón especificada';
-      let puntajeAjuste = Number.isFinite(parsed.puntajeAjuste) ? parsed.puntajeAjuste : 0;
+      const rawJson: unknown = JSON.parse(rawText);
+      const parsed = validateGeminiJobEvaluation(rawJson, job.title);
+      let aplica = parsed.aplica;
+      let razon = parsed.razon;
+      let puntajeAjuste = parsed.puntajeAjuste;
 
       // Guarda de seguridad: jamás permitir que una vacante sea descartada por falta de descripción
       if (
@@ -394,11 +435,8 @@ export class AiService {
         throw new Error(`Gemini devolvió respuesta vacía para el campo "${ctx.label}".`);
       }
 
-      const parsed = JSON.parse(rawText) as { answer?: string };
-      const answer = parsed.answer?.trim();
-      if (!answer) {
-        throw new Error(`Gemini no devolvió "answer" para el campo "${ctx.label}".`);
-      }
+      const rawJson: unknown = JSON.parse(rawText);
+      const answer = validateGeminiFormAnswer(rawJson, ctx.label);
 
       if (ctx.fieldType === 'number') {
         const numericMatch = answer.match(/\d+/);
